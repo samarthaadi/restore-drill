@@ -1,0 +1,141 @@
+"""Starts Memos and talks to it, for the live app and for a restored copy: python3 -m common.memos serve."""
+import hashlib
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import time
+import typing
+import urllib.error
+import urllib.request
+
+from common import pg, settings
+
+
+class Copy(typing.NamedTuple):
+    proc: subprocess.Popen
+    url: str
+    db: str
+    data_dir: str
+
+
+def _env(db, data_dir, addr, port):
+    host = os.environ.get("PGHOST", "/var/run/postgresql")
+    dsn = f"host={host} port={os.environ.get('PGPORT', '5432')} user=memos dbname={db} sslmode=disable"
+    return {**os.environ, "MEMOS_DRIVER": "postgres", "MEMOS_DSN": dsn, "MEMOS_DATA": data_dir,
+            "MEMOS_ADDR": addr, "MEMOS_PORT": str(port)}
+
+
+def start(db, data_dir, port):
+    """A Memos on DB and DATA_DIR at 127.0.0.1:PORT, once it answers. It never applies a configuration."""
+    os.makedirs(data_dir, exist_ok=True)
+    env = _env(db, data_dir, "127.0.0.1", port) | {"MEMOS_CONFIG_APPLY": "off"}
+    proc = subprocess.Popen([settings.MEMOS], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL)
+    copy = Copy(proc, f"http://127.0.0.1:{port}", db, data_dir)
+    deadline = time.monotonic() + settings.MEMOS_START_S
+    while proc.poll() is None and time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(copy.url + "/healthz", timeout=1) as r:
+                if r.status == 200:
+                    return copy
+        except OSError:
+            time.sleep(0.05)
+    stop(copy)
+    raise RuntimeError(f"Memos did not start within {settings.MEMOS_START_S:g} s")
+
+
+def stop(copy):
+    if copy.proc.poll() is None:
+        copy.proc.terminate()
+        try:
+            copy.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            copy.proc.kill()
+            copy.proc.wait()
+
+
+def data_dir():
+    """The live app's data folder."""
+    return settings.MEMOS_DATA
+
+
+def version():
+    """26.11.3, from "memos --version", or None."""
+    try:
+        done = subprocess.run([settings.MEMOS, "--version"], capture_output=True, text=True,
+                              timeout=settings.COMMAND_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = done.returncode == 0 and re.search(r"\d+\.\d+\.\d+", done.stdout)
+    return found.group() if found else None
+
+
+def serve():
+    """The live service on demo-app: waits for Postgres (which systemd starts), then becomes Memos."""
+    deadline = time.monotonic() + settings.MEMOS_START_S
+    while not pg.ready():
+        if time.monotonic() > deadline:
+            sys.exit(f"Postgres did not answer in {settings.MEMOS_START_S:g} s")
+        time.sleep(1)
+    env = _env(settings.MEMOS_DB, settings.MEMOS_DATA, settings.LISTEN_HOST, settings.MEMOS_PORT)
+    os.execve(settings.MEMOS, [settings.MEMOS], env)
+
+
+def call(base, path, body=None, token=None, method=None):
+    """Memos's answer as JSON. Waits while Memos answers 429 (120 notes a minute) or isn't up yet."""
+    headers = {"Content-Type": "application/json"} | ({"Authorization": "Bearer " + token} if token else {})
+    data = json.dumps(body).encode() if body is not None else None
+    deadline = time.monotonic() + settings.MEMOS_PATIENCE_S
+    while True:
+        request = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=settings.HTTP_TIMEOUT_S) as r:
+                return json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            with e:
+                if e.code != 429:
+                    raise
+                wait = float(e.headers.get("Retry-After") or 2)
+        except OSError:
+            wait = 1
+        if time.monotonic() + wait > deadline:
+            raise TimeoutError(f"Memos did not answer {path} in {settings.MEMOS_PATIENCE_S:g} s")
+        time.sleep(wait)
+
+
+TOKEN_ID = "restore-drill"
+FIRST_ADMIN = """(SELECT id FROM "user" WHERE role = 'ADMIN' AND row_status = 'NORMAL' ORDER BY id LIMIT 1)"""
+
+
+def add_token(db, live=False):
+    """A new token for the first active admin, added by SQL, so no password is needed. On the live app
+    (LIVE) only if the account has no tokens yet: None if it has. On the bench it may replace them."""
+    token = "memos_pat_" + secrets.token_hex(16)
+    value = json.dumps({"tokens": [{"tokenId": TOKEN_ID, "tokenHash": hashlib.sha256(token.encode()).hexdigest(),
+                                    "description": "restore drill"}]})
+    then = "DO NOTHING" if live else "DO UPDATE SET value = excluded.value"
+    added = pg.psql(pg.env(db, "postgres"), f"""
+        INSERT INTO user_setting (user_id, key, value) SELECT {FIRST_ADMIN}, 'PERSONAL_ACCESS_TOKENS', :'value'
+          WHERE {FIRST_ADMIN} IS NOT NULL
+          ON CONFLICT (user_id, key) {then} RETURNING user_id;""", value=value)
+    if not added and not pg.psql(pg.env(db, "postgres"), f"SELECT {FIRST_ADMIN};"):
+        raise LookupError("there is no account to add a token to")
+    return token if added else None
+
+
+def drop_token(db):
+    """Removes our token, and only ours."""
+    pg.psql(pg.env(db, "postgres"), """
+        DELETE FROM user_setting WHERE key = 'PERSONAL_ACCESS_TOKENS'
+           AND jsonb_array_length(value::jsonb -> 'tokens') = 1 AND value::jsonb -> 'tokens' -> 0 ->> 'tokenId' = :'id';
+        UPDATE user_setting SET value = jsonb_set(value::jsonb, '{tokens}', (SELECT jsonb_agg(t)
+               FROM jsonb_array_elements(value::jsonb -> 'tokens') t WHERE t ->> 'tokenId' <> :'id'))::text
+         WHERE key = 'PERSONAL_ACCESS_TOKENS'
+           AND value::jsonb -> 'tokens' @> jsonb_build_array(jsonb_build_object('tokenId', :'id'));""", id=TOKEN_ID)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["serve"]:
+    serve()

@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from bench import service
-from common import settings
+from common import memos, settings
 from tests import helpers
 
 FIELDS = {"instance", "dirty", "leftovers", "postgres", "postgres_version", "memos_version",
@@ -144,9 +144,9 @@ class Leftovers(unittest.TestCase):
         self.assertEqual(service.leftovers(), -1)
 
     def test_memos_version(self):
-        self.assertEqual(service.memos_version(), "26.11.3")
+        self.assertEqual(memos.version(), "26.11.3")
         os.remove(settings.MEMOS)
-        self.assertIsNone(service.memos_version())
+        self.assertIsNone(memos.version())
 
 
 class Internet(unittest.TestCase):

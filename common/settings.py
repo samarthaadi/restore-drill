@@ -24,10 +24,20 @@ REQUEST_TIMEOUT_S = float(_get("REQUEST_TIMEOUT_S", "30"))   # so a silent clien
 BENCH_PORT = int(_get("BENCH_PORT", "8090"))
 BENCH_HOME = _get("BENCH_HOME", "/home/sprite")      # where restored-* photo folders are made
 MARKER = _get("MARKER", "/home/sprite/rd-dirty")     # only a real wipe removes it
+BENCH_MIN_FREE_MB = int(_get("BENCH_MIN_FREE_MB", "500"))   # less free disk than this, and a problem is the bench's
+BENCH_FILES = _get("BENCH_FILES", "/home/sprite/rd-incoming")   # the three files of the backup being tried
 PG_BIN = _get("PG_BIN", "/usr/lib/postgresql/17/bin")
+PG_TIMEOUT_S = float(_get("PG_TIMEOUT_S", "600"))     # each psql, pg_dump or pg_restore
 PGREP = _get("PGREP", "pgrep")
 CURL = _get("CURL", "curl")
 MEMOS = _get("MEMOS", "/usr/local/bin/memos")
+MEMOS_START_S = float(_get("MEMOS_START_S", "30"))
+MEMOS_DB = _get("MEMOS_DB", "memos")                    # the live app's database, on demo-app
+MEMOS_DATA = _get("MEMOS_DATA", "/home/sprite/memos-data")   # the live app's data folder, on demo-app
+MEMOS_PORT = int(_get("MEMOS_PORT", "8080"))
+MEMOS_URL = _get("MEMOS_URL", "http://127.0.0.1:8080")       # the live app, from demo-app itself
+MEMOS_PATIENCE_S = float(_get("MEMOS_PATIENCE_S", "120"))    # while Memos answers 429
+OWNER_PASSWORD = _get("OWNER_PASSWORD", "/home/sprite/owner-password")   # only with seed --create-owner
 GATEWAY_URL = _get("GATEWAY_URL", "http://sprite.internal/v1/gateway/list")
 INTERNET_TARGETS = _get("INTERNET_TARGETS", "https://example.com https://1.1.1.1").split()
 COMMAND_TIMEOUT_S = float(_get("COMMAND_TIMEOUT_S", "3"))   # for each question /health asks
@@ -40,6 +50,17 @@ POLL_S = float(_get("POLL_S", "2"))
 WAKE_PATIENCE_S = float(_get("WAKE_PATIENCE_S", "60"))
 WIPE_PATIENCE_S = float(_get("WIPE_PATIENCE_S", "180"))
 RESTORE_TIMEOUT_S = float(_get("RESTORE_TIMEOUT_S", "120"))
+SEND_TIMEOUT_S = float(_get("SEND_TIMEOUT_S", "120"))          # one file to the bench
+ATTEMPT_PATIENCE_S = float(_get("ATTEMPT_PATIENCE_S", "900"))  # a restore and its checks
+
+# Box, through Fly's connection. The address is looked up in GATEWAY_URL for every call.
+BOX_ROOT = _get("BOX_ROOT", "restore-drill")
+BOX_PATIENCE_S = float(_get("BOX_PATIENCE_S", "900"))     # Box down or renewing its sign-in
+BOX_FIRST_WAIT_S = float(_get("BOX_FIRST_WAIT_S", "2"))   # then 4, 8 ... up to BOX_LONGEST_WAIT_S
+BOX_LONGEST_WAIT_S = float(_get("BOX_LONGEST_WAIT_S", "30"))
+BOX_TIMEOUT_S = float(_get("BOX_TIMEOUT_S", "120"))       # one request, uploads included
+BOX_PART_BYTES = int(_get("BOX_PART_BYTES", str(32 * 1024 * 1024)))
+MAX_FILE_BYTES = int(_get("MAX_FILE_BYTES", "30000000"))
 
 
 def now():
@@ -51,6 +72,13 @@ def stamp(dt):
     if dt.utcoffset() is None:
         raise ValueError("a time without a time zone can't be stamped")
     return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+
+
+def unstamp(text):
+    """The UTC time of a backup or run ID. ValueError if it isn't one."""
+    if not isinstance(text, str) or len(text) != 18:
+        raise ValueError(f"not a time stamp: {text!r}")
+    return datetime.datetime.strptime(text, "%Y-%m-%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
 
 
 def config_path():

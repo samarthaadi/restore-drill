@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Restore Drill</title>
+<style>
+  :root { color-scheme: light dark; --ok: #1a7f37; --bad: #c62828; --dim: #6b7280; }
+  body { font: 17px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 .5rem; }
+  .badge { display: inline-block; background: #fde68a; color: #5c3d00; border-radius: .3rem; padding: .1rem .5rem;
+           font-size: .85rem; margin-bottom: .5rem; }
+  .sub { margin: 0 0 1.5rem; }
+  ul { list-style: none; padding: 0; margin: 0 0 1.5rem; }
+  li { padding: .3rem 0; border-bottom: 1px solid rgba(127, 127, 127, .25); display: flex; justify-content: space-between; }
+  .pass { color: var(--ok); } .fail, .error { color: var(--bad); } .not_checked { color: var(--dim); }
+  .small { color: var(--dim); font-size: .85rem; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<div class="badge" id="planted"{{planted_hidden}}>Planted by us for the demo</div>
+<h1 id="headline">{{headline}}</h1>
+<p class="sub" id="sub"></p>
+<ul id="checks"></ul>
+<p class="small" id="stages"></p>
+<p class="small" id="when"></p>
+<p class="small">Every night this restores the newest backup of a notes app on a wiped computer with no internet,
+  checks it, and says whether the data could be recovered.</p>
+<script>
+  const WORDS = {pass: "yes", fail: "no", not_checked: "not checked", error: "no result"};
+  const $ = (id) => document.getElementById(id);
+
+  function show(s) {
+    $("headline").textContent = s.headline || "";
+    $("planted").hidden = !s.planted;
+    const sub = [];
+    if (s.verdict === "recoverable" && typeof s.recover_seconds === "number") {
+      sub.push(`Restored in ${Math.round(s.recover_seconds)} seconds.`);
+    }
+    if (s.loss_text && s.verdict) sub.push(s.loss_text);
+    if (typeof s.notes_expected === "number" && typeof s.notes_restored === "number") {
+      sub.push(`${s.notes_restored} of ${s.notes_expected} notes came back.`);
+    }
+    $("sub").textContent = sub.join(" ");
+    const list = $("checks");
+    list.replaceChildren();
+    for (const c of s.checks || []) {
+      const li = document.createElement("li");
+      const label = document.createElement("span");
+      const status = document.createElement("span");
+      label.textContent = c.label;
+      status.textContent = WORDS[c.status] || "no result";
+      status.className = WORDS[c.status] ? c.status : "error";
+      li.append(label, status);
+      list.append(li);
+    }
+    $("stages").textContent = (s.stages || []).map((t) => `${t.name} ${t.seconds.toFixed(1)} s`).join(" · ");
+    $("when").textContent = s.finished_at ? `Checked ${s.finished_at.replace("T", " ").replace("Z", " UTC")}.` : "";
+  }
+
+  async function refresh() {
+    try {
+      const answer = await fetch("/api/state", {cache: "no-store"});
+      if (answer.ok) show(await answer.json());
+    } catch (e) { /* keep what is shown; try again in 5 seconds */ }
+  }
+  refresh();
+  setInterval(refresh, 5000);
+</script>
+</body>
+</html>

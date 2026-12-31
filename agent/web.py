@@ -1,71 +1,85 @@
-"""The public page, as plain text: python3 -m agent.web public 8080. It only reads, and changes nothing."""
+"""The public page: python3 -m agent.web public 8080. It only reads, and changes nothing."""
 import argparse
-import datetime
+import html
+import json
+import math
+import os
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from agent import ledger
+from agent import ledger, verdict
 from common import settings
 
+PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "page.html")
+HEADLINE_KINDS = ("nightly", "second_chance", "manual")      # wipe checks and rehearsals are never the headline
+# The page's words for each check, fixed here: a label from a record never reaches the page.
+LABELS = {"arrived": "The backup arrived", "same_file": "It is the same file that was made",
+          "restores": "The database restores", "counts": "Row counts match", "app_opens": "The app opens",
+          "photo_files": "Photo files are there and undamaged", "photos_open": "Photos open in the app",
+          "looks_like_last_proven": "It looks like the last good backup"}
+STATUSES = ("pass", "fail", "not_checked", "error")
+STAGES = (("download", "download_s"), ("wipe", None), ("restore", "restore_db_s"), ("photos", "unpack_files_s"),
+          ("checks", "checks_s"))
+TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
-def _view(run):
-    """The only fields the page may use. Nothing else from the record reaches it."""
-    attempt = (run.get("attempts") or [{}])[-1]
-    wipe, isolation = attempt.get("wipe") or {}, attempt.get("isolation") or {}
-    return {"finished_at": run.get("finished_at"), "reason": run.get("reason"), "planted": run.get("planted"),
-            "wiped": bool(wipe), "new_instance": wipe.get("new_instance") is True,
-            "marker_gone": wipe.get("marker_gone") is True, "seconds": wipe.get("seconds"),
-            "internet": isolation.get("internet"), "connections": isolation.get("connections")}
+
+def _time(value):
+    return value if isinstance(value, str) and TIME.match(value) else None
 
 
-def public_text(run, now):
-    if run is None:
-        return "Nothing has been tested yet.\n"
+def _number(value):
     try:
-        v = _view(run)
-        text = _text(v, now)
-    except (AttributeError, TypeError, ValueError):      # an odd record must not take the page down
-        return "The last result could not be read.\n"
-    if not v["planted"]:
-        return text
-    # Only fixed words: the record's own value never reaches the page.
-    if v["planted"] == "no_wipe":
-        return "Planted by us for the demo: the wipe was skipped on purpose. " + text
-    return "Planted by us for the demo. " + text
+        return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+    except OverflowError:                      # an int too big for a float
+        return None
 
 
-def _text(v, now):
-    """Only reason "ok" with every fact good reads as a success. Anything else ends in a fixed failure sentence."""
-    finished = datetime.datetime.strptime(v["finished_at"], "%Y-%m-%dT%H:%M:%SZ")
-    ago = int((now - finished.replace(tzinfo=datetime.timezone.utc)).total_seconds())
-    if v["reason"] == "interrupted":
-        return f"Test machine checked {ago} seconds ago. The last check stopped before it finished.\n"
-    if v["reason"] == "wipe_not_proven" or not (v["wiped"] and v["marker_gone"] and v["new_instance"]):
-        return f"Test machine checked {ago} seconds ago. The wipe could not be proven.\n"
-    words = [f"Test machine wiped {ago} seconds ago.", "Marker gone.", "New start."]
-    internet, links = v["internet"], v["connections"]
-    if internet == "blocked":
-        words.append("No internet.")
-    elif internet == "open":
-        words.append("It could reach the internet.")
-    if type(links) is int and links == 0:
-        words.append("No connections.")
-    elif type(links) is int and links > 0:
-        words.append(f"It had {links} connection{'s' if links != 1 else ''}.")
-    elif links == -1:
-        words.append("Its connections could not be read.")
-    seconds = v["seconds"]
-    if type(seconds) in (int, float):
-        words.append(f"Took {seconds:.1f} seconds.")
-    online = internet == "open" or (type(links) is int and links > 0)
-    offline = internet == "blocked" and type(links) is int and links == 0
-    if online:
-        words.append("The test machine was not offline, so nothing was tested on it.")
-    elif not offline:
-        words.append("Whether the test machine was offline could not be checked, so nothing was tested on it.")
-    elif v["reason"] != "ok" or type(seconds) not in (int, float):
-        words.append("The last check did not pass.")
-    return " ".join(words) + "\n"
+def _dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def public_view(run, now):
+    """The only fields the page may show (section 5), each checked or made from fixed words. The loss is
+    worked out for NOW, because it grows."""
+    if run is None:
+        return {"headline": "Nothing has been tested yet."}
+    try:
+        return _view(run, now)
+    except (AttributeError, TypeError, ValueError, KeyError):     # an odd record must not take the page down
+        return {"headline": "The last result could not be read."}
+
+
+def _view(run, now):
+    attempts = run.get("attempts") if isinstance(run.get("attempts"), list) else []
+    attempt = _dict(attempts[-1] if attempts else None)
+    proven_at = _time(_dict(run.get("last_proven")).get("taken_at"))
+    checks = [c for c in attempt.get("checks") or [] if isinstance(c, dict) and c.get("id") in LABELS]
+    timings, wipe = _dict(attempt.get("timings")), _dict(attempt.get("wipe"))
+    stages = [{"name": name, "seconds": _number(wipe.get("seconds") if key is None else timings.get(key))}
+              for name, key in STAGES]
+    facts = _dict(attempt.get("facts"))
+    expected, restored = _dict(facts.get("expected")), _dict(facts.get("restored"))
+    count = lambda value: value if type(value) is int and value >= 0 else None
+    return {"headline": verdict.headline(run),
+            "verdict": run.get("verdict") if run.get("verdict") in verdict.FIRST_WORDS else None,
+            "reason": run.get("reason") if run.get("reason") in verdict.WORDS else None,
+            "kind": run.get("kind") if run.get("kind") in ledger.KINDS else None,
+            "started_at": _time(run.get("started_at")), "finished_at": _time(run.get("finished_at")),
+            "planted": bool(run.get("planted")),                  # a badge, never the record's own words
+            "recover_seconds": _number(run.get("recover_seconds")),
+            "last_proven_at": proven_at,
+            "loss_text": verdict.loss_text(proven_at, now) if proven_at else "No backup has been proven yet.",
+            "checks": [{"label": LABELS[c["id"]], "status": c.get("status") if c.get("status") in STATUSES else "error"}
+                       for c in checks],
+            "stages": [s for s in stages if s["seconds"] is not None],
+            "notes_expected": count(expected.get("notes")), "notes_restored": count(restored.get("notes")),
+            "photos_expected": count(expected.get("photos")), "photos_opened": None}
+
+
+def state():
+    return public_view(ledger.latest(HEADLINE_KINDS), settings.now())
+
 
 def handler(mode):
     class Handler(BaseHTTPRequestHandler):
@@ -75,8 +89,15 @@ def handler(mode):
             path = self.path.split("?")[0]
             if path == "/healthz":
                 self._send(200, "ok\n")
+            elif path == "/api/state":
+                self._send(200, json.dumps(state(), allow_nan=False), {"Content-Type": "application/json"})
             elif path == "/":
-                self._send(200, public_text(ledger.latest(["wipe_check"]), settings.now()))
+                with open(PAGE) as f:
+                    page = f.read()
+                shown = state()                                       # the page also works without JavaScript
+                page = page.replace("{{headline}}", html.escape(shown["headline"]))
+                page = page.replace("{{planted_hidden}}", "" if shown.get("planted") else " hidden")
+                self._send(200, page, {"Content-Type": "text/html; charset=utf-8"})
             else:
                 self._send(404, "Not found.\n")
 
@@ -95,6 +116,7 @@ def handler(mode):
             for key, value in {"Content-Type": "text/plain; charset=utf-8", **(headers or {})}.items():
                 self.send_header(key, value)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)

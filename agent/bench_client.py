@@ -1,7 +1,10 @@
 """The agent's side of the bench: wake it, wipe it and prove both the wipe and that it is offline."""
 import argparse
+import hashlib
 import http.client
 import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -133,23 +136,95 @@ def prove(pretend=None):
 def _check(run, checkpoint, pretend):
     attempt = {"wipe": None, "isolation": None}
     run["attempts"].append(attempt)
+    problem = wipe_and_isolate(attempt, checkpoint, pretend)
+    if problem:
+        run["reason"] = problem
+        return 1
+    run["verdict"], run["reason"] = None, "ok"      # a wipe check proves the bench, it has no backup verdict
+    return 0
+
+
+def wipe_and_isolate(attempt, checkpoint, pretend=None):
+    """Wipes the bench and checks that it is offline, writing both into ATTEMPT. None if both are proven,
+    else the reason: wipe_not_proven or bench_not_isolated."""
     try:
         attempt["wipe"], answer = _wipe(checkpoint, pretend)
     except WipeNotProven as e:
         print(f"NOT PROVEN  {e}")
-        run["reason"] = "wipe_not_proven"
-        return 1
+        return "wipe_not_proven"
     # Judged from the same answer that proved the wipe, so nothing can change in between.
     internet, links = answer.get("internet"), answer.get("connections")
     if internet in ("blocked", "open") and type(links) is int:
         attempt["isolation"] = {"internet": internet, "connections": links}
     isolated = internet == "blocked" and links == 0 and type(links) is int
     print(f"{'isolated' if isolated else 'NOT ISOLATED':<12}internet {internet}, connections {links}")
-    if not isolated:
-        run["reason"] = "bench_not_isolated"
-        return 1
-    run["verdict"], run["reason"] = None, "ok"      # a wipe check proves the bench, it has no backup verdict
-    return 0
+    return None if isolated else "bench_not_isolated"
+
+
+class BenchError(Exception):
+    """The bench didn't take the files, or gave no result."""
+
+
+def _ask(method, path, body=None, headers=None, timeout=None):
+    """(status, body), also for error answers. BenchError if there is no answer."""
+    request = urllib.request.Request(settings.BENCH_URL + path, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout or settings.HTTP_TIMEOUT_S) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code, e.read()
+    except NO_ANSWER as e:
+        raise BenchError(f"{method} {path}: no answer ({e})")
+
+
+def send_files(folder, manifest):
+    """Sends the three files. The bench keeps each only if it matches the manifest's SHA-256."""
+    for name, part in (("memos.dump", "dump"), ("files.tar.gz", "files"), ("manifest.json", None)):
+        with open(os.path.join(folder, name), "rb") as f:
+            data = f.read()
+        sha256 = manifest[part]["sha256"] if part else hashlib.sha256(data).hexdigest()
+        status, _ = _ask("PUT", f"/files/{name}", data, {"X-Sha256": sha256}, settings.SEND_TIMEOUT_S)
+        if status != 201:
+            raise BenchError(f"the bench refused {name}: {status}")
+
+
+def readable(answer):
+    """True if a finished attempt has the shape the drill reads: checks with an id and a status, timings,
+    and a profile (or none)."""
+    checks, timings, profile = answer.get("checks", []), answer.get("timings", {}), answer.get("profile")
+    return (isinstance(checks, list)
+            and all(isinstance(c, dict) and isinstance(c.get("id"), str) and isinstance(c.get("status"), str)
+                    for c in checks)
+            and isinstance(timings, dict)
+            and (profile is None or (isinstance(profile, dict) and isinstance(profile.get("tables", {}), dict)
+                                     and isinstance(profile.get("facts"), (dict, type(None))))))
+
+
+def attempt():
+    """Starts an attempt and waits for its answer."""
+    status, body = _ask("POST", "/attempts", b"{}", {"Content-Type": "application/json"})
+    if status != 202:
+        raise BenchError(f"the attempt could not start: {status}")
+    try:
+        attempt_id = json.loads(body)["attempt_id"]
+    except (ValueError, TypeError, KeyError):
+        attempt_id = None
+    if not (isinstance(attempt_id, str) and re.match(r"^a\d+$", attempt_id)):
+        raise BenchError("the bench's answer to a new attempt could not be read")
+    deadline = time.monotonic() + settings.ATTEMPT_PATIENCE_S
+    while time.monotonic() < deadline:
+        try:
+            status, body = _ask("GET", f"/attempts/{attempt_id}")
+            answer = json.loads(body) if status == 200 else None
+        except (BenchError, ValueError):
+            answer = None                         # a short break doesn't end the attempt
+        if isinstance(answer, dict) and answer.get("state") in ("done", "error"):
+            if not readable(answer):
+                raise BenchError("the bench's result could not be read")
+            return answer
+        time.sleep(settings.POLL_S)
+    raise BenchError(f"the attempt gave no result in {settings.ATTEMPT_PATIENCE_S:g} s")
 
 
 def main(argv):
@@ -163,3 +238,4 @@ def main(argv):
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
+

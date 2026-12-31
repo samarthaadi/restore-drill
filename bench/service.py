@@ -4,16 +4,18 @@ import hashlib
 import http.client
 import json
 import os
-import re
 import secrets
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from common import settings
+from bench import attempt
+from common import memos, pg, settings
 
 INSTANCE = secrets.token_hex(6)          # new every time the service starts, so a restart shows
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -71,11 +73,6 @@ def leftovers():
     return folders + int(databases) + memos
 
 
-def postgres():
-    done = _run([os.path.join(settings.PG_BIN, "pg_isready"), "-q"])
-    return bool(done) and done.returncode == 0
-
-
 # curl exit codes that clearly mean "no connection". 6: the name can't be looked up. 7: refused.
 # 35: the TLS handshake was cut, which is how Fly's deny rule ends a connection to a bare IP (seen live,
 # together with 6 for the name). 28, a timeout, is not here: a slow but open connection ends the same way.
@@ -119,20 +116,71 @@ def postgres_version():
     return answer.split()[0] if answer else None
 
 
-def memos_version():
-    done = _run([settings.MEMOS, "--version"])
-    found = done and done.returncode == 0 and re.search(r"\d+\.\d+\.\d+", done.stdout)
-    return found.group() if found else None
-
-
 def health():
     """Every question at once, so one slow answer can't make /health slow."""
     with ThreadPoolExecutor(5) as pool:
-        left, up, version = pool.submit(leftovers), pool.submit(postgres), pool.submit(postgres_version)
+        left, up, version = pool.submit(leftovers), pool.submit(pg.ready), pool.submit(postgres_version)
         offline, links = pool.submit(internet), pool.submit(connections)
         return {"instance": INSTANCE, "dirty": os.path.exists(settings.MARKER), "leftovers": left.result(),
                 "postgres": up.result(), "postgres_version": version.result(), "memos_version": MEMOS_VERSION,
                 "internet": offline.result(), "connections": links.result(), "code": CODE}
+
+
+FILES = ("memos.dump", "files.tar.gz", "manifest.json")
+
+
+def receive(name, stream, length, sha256):
+    """Keeps NAME only if all LENGTH bytes arrived and their SHA-256 is SHA256: {"bytes", "sha256"}, else None.
+    A file that fails leaves nothing behind, and an earlier good copy stays."""
+    os.makedirs(settings.BENCH_FILES, exist_ok=True)
+    fd, part = tempfile.mkstemp(dir=settings.BENCH_FILES, prefix=".part-")
+    h, left = hashlib.sha256(), length
+    try:
+        with os.fdopen(fd, "wb") as f:
+            while left:
+                block = stream.read(min(left, 1 << 20))
+                if not block:
+                    break                         # the caller hung up early
+                f.write(block)
+                h.update(block)
+                left -= len(block)
+        if left or h.hexdigest() != sha256.lower():
+            return None
+        os.replace(part, os.path.join(settings.BENCH_FILES, name))
+        return {"bytes": length, "sha256": h.hexdigest()}
+    finally:
+        if os.path.exists(part):
+            os.unlink(part)
+
+
+ATTEMPTS = {}                  # attempt_id: its answer, for as long as this service runs
+_attempts = threading.Lock()
+
+
+def _running():
+    return any(a["state"] == "running" for a in ATTEMPTS.values())
+
+
+def start_attempt():
+    """The new attempt's ID, or None if one is running or a file is missing."""
+    with _attempts:
+        if _running() or not all(os.path.exists(os.path.join(settings.BENCH_FILES, name)) for name in FILES):
+            return None
+        attempt_id = f"a{len(ATTEMPTS) + 1}"
+        ATTEMPTS[attempt_id] = {"attempt_id": attempt_id, "state": "running", "step": "start"}
+    threading.Thread(target=_attempt, args=(attempt_id,), daemon=True).start()
+    return attempt_id
+
+
+def _attempt(attempt_id):
+    with settings.Awake():                    # background work alone doesn't keep a Sprite awake
+        try:
+            with open(os.path.join(settings.BENCH_FILES, "manifest.json")) as f:
+                result = attempt.run(json.load(f))
+        except Exception as e:                # whatever happens, the attempt ends, and never as a pass
+            result = {"state": "error", "step": "start", "checks": [], "log": f"{type(e).__name__}: {e}"[-2000:]}
+    with _attempts:
+        ATTEMPTS[attempt_id] = {"attempt_id": attempt_id, **result}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -143,6 +191,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/health":
             self._send(200, json.dumps(health()).encode(), "application/json")
+        elif self.path.startswith("/attempts/") and self.path[len("/attempts/"):] in ATTEMPTS:
+            with _attempts:
+                answer = json.dumps(ATTEMPTS[self.path[len("/attempts/"):]]).encode()
+            self._send(200, answer, "application/json")
         else:
             self._send(404)
 
@@ -152,8 +204,42 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/dirty":
             open(settings.MARKER, "w").close()
             self._send(204)
+        elif self.path == "/attempts":
+            try:
+                request = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            except ValueError:
+                request = None
+            if not isinstance(request, dict):
+                return self._send(400)
+            attempt_id = start_attempt()
+            if attempt_id is None:
+                return self._send(409)
+            self._send(202, json.dumps({"attempt_id": attempt_id}).encode(), "application/json")
         else:
             self._send(404)
+
+    def do_PUT(self):
+        if self._public():
+            return
+        name = self.path[len("/files/"):] if self.path.startswith("/files/") else None
+        if name not in FILES:
+            return self._send(404)
+        sha256, length = self.headers.get("X-Sha256"), self.headers.get("Content-Length", "")
+        if not sha256 or not length.isdigit():
+            return self._send(400)
+        if int(length) > settings.MAX_FILE_BYTES:
+            return self._send(413)
+        if _running():
+            return self._send(409)                # the attempt is reading the files
+        try:
+            kept = receive(name, self.rfile, int(length), sha256)
+        except OSError:
+            self.close_connection = True
+            return
+        if kept is None:
+            self.close_connection = True          # the body may not all have been read
+            return self._send(422)
+        self._send(201, json.dumps(kept).encode(), "application/json")
 
     def _public(self):
         """Fly adds this header to requests from the internet. Only the agent may call the bench."""
@@ -172,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(port):
     global MEMOS_VERSION
-    MEMOS_VERSION = memos_version()        # before anything is counted
+    MEMOS_VERSION = memos.version()        # before anything is counted
     ThreadingHTTPServer((settings.LISTEN_HOST, port), Handler).serve_forever()
 
 

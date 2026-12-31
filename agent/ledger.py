@@ -49,8 +49,8 @@ def save(run):
     settings.write_json(_path(run["run_id"]), run)
 
 
-def latest(kinds):
-    """The newest finished run of these kinds, or None."""
+def latest(kinds, test=None):
+    """The newest finished run of these kinds (for which TEST is true, if given), or None."""
     folder = _folder()
     names = os.listdir(folder) if os.path.isdir(folder) else []
     for name in sorted((n for n in names if RECORD_NAME.match(n)), key=_order, reverse=True):
@@ -59,7 +59,7 @@ def latest(kinds):
                 run = json.load(f)
         except (OSError, ValueError):   # unreadable, half written or damaged: never take the page down for it
             continue
-        if isinstance(run, dict) and run.get("kind") in kinds and run.get("state") == "done":
+        if isinstance(run, dict) and run.get("kind") in kinds and run.get("state") == "done" and (not test or test(run)):
             return run
     return None
 
