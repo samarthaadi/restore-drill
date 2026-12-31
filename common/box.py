@@ -149,10 +149,13 @@ def items(folder_id):
         page = _json(call("GET", f"/2.0/folders/{folder_id}/items?limit={PAGE}&offset={len(found)}"
                                  "&fields=id,type,name,size,sha1,created_at"))
         entries = page.get("entries") if isinstance(page, dict) else None
-        if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-            raise BoxError("Box's list of a folder could not be read")
+        total = page.get("total_count") if isinstance(page, dict) else None
+        if not isinstance(entries, list) or not all(
+                isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k] for k in ("id", "type", "name"))
+                for e in entries) or (entries and type(total) is not int):
+            raise BoxError("Box's list of a folder could not be read")       # Box's problem, never the backup's
         found += entries
-        if not entries or len(found) >= page.get("total_count", 0):     # an empty page ends a stale count
+        if not entries or len(found) >= total:          # an empty page ends a stale count
             return found
 
 
@@ -189,17 +192,22 @@ def backups():
     return sorted(found, key=lambda b: b.backup_id, reverse=True)
 
 
+def _multipart(attributes, data):
+    """The body and headers of an upload: the part attributes before the part file."""
+    boundary = secrets.token_hex(16)
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="attributes"\r\n\r\n{json.dumps(attributes)}\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="upload"\r\n'
+            f'Content-Type: application/octet-stream\r\n\r\n').encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    sha1 = hashlib.sha1(data).hexdigest()
+    return body, {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-MD5": sha1}   # SHA-1 here
+
+
 def upload(folder_id, name, data):
     """Box's entry for the new file NAME in FOLDER_ID. Never replaces anything."""
     if len(data) > settings.MAX_FILE_BYTES:
         raise ValueError(f"{name} is {len(data)} bytes, over the limit of {settings.MAX_FILE_BYTES}; nothing was sent")
     sha1 = hashlib.sha1(data).hexdigest()
-    boundary = secrets.token_hex(16)
-    attributes = json.dumps({"name": name, "parent": {"id": folder_id}})
-    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="attributes"\r\n\r\n{attributes}\r\n'
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="upload"\r\n'
-            f'Content-Type: application/octet-stream\r\n\r\n').encode() + data + f"\r\n--{boundary}--\r\n".encode()
-    headers = {"Content-Type": f"multipart/form-data; boundary={boundary}", "Content-MD5": sha1}   # Box wants SHA-1 here
+    body, headers = _multipart({"name": name, "parent": {"id": folder_id}}, data)
     try:
         return _json(call("POST", "/upload/files/content", body, headers, ok=(201,)))["entries"][0]
     except Conflict as e:
@@ -211,8 +219,9 @@ def upload(folder_id, name, data):
         raise BoxError(f"{name!r} is already in Box with other contents; it is never replaced")
 
 
-def probe():
-    """Adds a 1 MB file to probe/, reads it back and compares. Never touches a backup."""
+def probe(overwrite=False):
+    """Adds a 1 MB file to probe/, reads it back and compares. With OVERWRITE, then tries to replace that file
+    and to rename it, and says what Box did with each. Never touches a backup."""
     name = f"probe-{settings.stamp(settings.now())}-{secrets.token_hex(3)}.bin"     # a new name every time
     data = secrets.token_bytes(1024 * 1024)
     try:
@@ -224,14 +233,58 @@ def probe():
         print(f"FAILED    {type(e).__name__}: {e}")
         return 1
     print("read back SHA-1 matches")
-    return 0
+    if not overwrite:
+        return 0
+    replaced = _try("replace", lambda: _replace(entry["id"], name, data))
+    renamed = _try("rename", lambda: _rename(entry["id"], name))
+    return 0 if replaced and renamed else 1
+
+
+def _try(what, attempt):
+    """False, after saying so, if Box gave no usable answer."""
+    try:
+        attempt()
+        return True
+    except BoxError as e:
+        print(f"{what:<9} no answer: {e}")
+        return False
+
+
+def _replace(file_id, name, data):
+    """A new version of our own file, at Box's real replace address. Then which bytes come back."""
+    new = secrets.token_bytes(1024)   # small: Fly refuses a large body with 502 before reading it, and 502 is retried
+    body, headers = _multipart({"name": name}, new)
+    try:
+        call("POST", f"/upload/files/{file_id}/content", body, headers, ok=(200, 201))
+        print("replace   allowed")
+    except BoxSignin as e:                        # 401, 403 or 404
+        print(f"replace   refused: {e}")
+    for label, bytes_ in (("replaced: the new bytes came back", new), ("unchanged: the first bytes came back", data)):
+        try:
+            download(file_id, len(bytes_), hashlib.sha1(bytes_).hexdigest())
+            print(f"content   {label}")
+            return
+        except TransferFailed:
+            continue
+    print("content   neither the first nor the new bytes came back")
+
+
+def _rename(file_id, name):
+    new = name.replace(".bin", "-renamed.bin")
+    try:
+        call("PUT", f"/2.0/files/{file_id}", json.dumps({"name": new}).encode(), {"Content-Type": "application/json"},
+             ok=(200,))
+        print(f"rename    allowed: now probe/{new}")
+    except BoxSignin as e:
+        print(f"rename    refused: {e}")
 
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="common.box")
     parser.add_argument("command", choices=["probe"])
-    parser.parse_args(argv)
-    return probe()
+    parser.add_argument("--overwrite", action="store_true", help="also try to replace and to rename the probe file")
+    args = parser.parse_args(argv)
+    return probe(args.overwrite)
 
 
 if __name__ == "__main__":

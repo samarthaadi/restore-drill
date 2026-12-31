@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from agent import ledger, night, web
@@ -40,22 +40,25 @@ class Night(unittest.TestCase):
         self.now = taken + dt.timedelta(hours=3)                   # the backup is due at its own minute
         settings.write_json(settings.config_path(), {"clean_checkpoint": "v1", "timezone": "UTC",
                                                      "backup_at": taken.strftime("%H:%M")})
+        self.clock = helpers.FakeTime()
 
     def send(self, change_dump=None):
         if change_dump:
             change_dump(os.path.join(self.work, "memos.dump"))
         backup.send(self.work, self.manifest)
 
-    def drill(self):
-        with mock.patch.object(settings, "now", return_value=self.now), redirect_stdout(io.StringIO()) as out:
-            code = night.main(["--kind", "manual"])
+    def drill(self, *argv, kind="manual"):
+        """One drill. Waits for Box and for a late backup go by on self.clock, not in real time."""
+        with mock.patch.object(settings, "now", return_value=self.now), redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(night, "time", self.clock), mock.patch.object(night.box, "time", self.clock):
+            code = night.main(["--kind", kind, *argv])
         self.lines = out.getvalue().splitlines()
         return code
 
     def runs(self):
         folder = os.path.join(settings.BASE, "runs")
         runs = []
-        for name in sorted(os.listdir(folder)):
+        for name in sorted(os.listdir(folder), key=ledger._order):          # oldest first, as the ledger counts
             with open(os.path.join(folder, name)) as f:
                 runs.append(json.load(f))
         return runs
@@ -270,6 +273,19 @@ class Retry(Night):
         self.drill()
         self.assertEqual(self.runs()[-1]["verdict"], "recoverable", self.lines)
 
+    def test_last_proven_unreadable_on_the_page(self):
+        ledger.save({"format": 1, "run_id": "2026-12-31T050002Z", "kind": "nightly", "state": "done",
+                     "verdict": "recoverable", "reason": "ok", "last_proven": {"backup_id": "x"}})
+        for down in (False, True):                     # also when Box stops the night first
+            with self.subTest(box_down=down):
+                self.box.script = [{"match": "/box/", "status": 401}] if down else []
+                self.drill()
+                run = self.runs()[-1]
+                self.assertEqual(run["reason"], "box_signin" if down else "last_proven_unreadable")
+                self.assertEqual(web.public_view(run, self.now)["loss_text"],
+                                 "The record of the last good backup could not be read.")
+                os.remove(os.path.join(settings.BASE, "runs", run["run_id"] + ".json"))
+
     def test_last_proven_unreadable_names_its_record(self):
         ledger.save({"format": 1, "run_id": "2026-12-31T050002Z", "kind": "nightly", "state": "done",
                      "verdict": "recoverable", "reason": "ok", "last_proven": {"backup_id": "x"}})
@@ -297,11 +313,447 @@ class Retry(Night):
                     self.assertEqual(run["verdict"], "not_tested", (run["reason"], self.lines))
                     self.assertEqual(run["attempts"], [])
 
+    def test_odd_entry_in_a_folder_list_is_box_unavailable(self):
+        for entry in (b'{"type": "folder", "name": "2027-01-02T020003Z"}', b'{"type": "file", "id": "5"}'):
+            with self.subTest(entry):
+                shutil.rmtree(os.path.join(settings.BASE, "runs"), ignore_errors=True)
+                self.box.script = [{"match": "/items", "body": b'{"total_count": 1, "entries": [' + entry + b']}'}]
+                self.assertEqual(self.drill(), 1)
+                [run] = self.runs()
+                self.assertEqual((run["state"], run["verdict"], run["reason"]),
+                                 ("done", "not_tested", "box_unavailable"), self.lines)
+
     def test_a_crash_is_recorded(self):
         with mock.patch.object(night.box, "backups", side_effect=RuntimeError("boom")), self.assertRaises(RuntimeError):
             self.drill()
         [run] = self.runs()
         self.assertEqual((run["state"], run["verdict"], run["reason"]), ("done", "not_tested", "interrupted"))
+
+
+def utc(text):
+    return dt.datetime.fromisoformat(text).replace(tzinfo=dt.timezone.utc)
+
+
+class BoxAtItsWorst(Night):
+    def setUp(self):
+        super().setUp()
+        helpers.use(self, {"RD_BOX_PATIENCE_S": "900", "RD_BOX_FIRST_WAIT_S": "2", "RD_BOX_LONGEST_WAIT_S": "30"})
+
+    def test_back_after_70_seconds(self):
+        self.send()
+        self.box.outage = lambda: 500 if self.clock.now < 70 else None
+        self.assertEqual(self.drill(), 0, self.lines)
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["reason"], run["report_saved"]), ("recoverable", "ok", True), self.lines)
+        self.assertGreaterEqual(self.clock.now, 70)
+
+    def test_never_back(self):
+        self.send()
+        self.box.outage = lambda: 500
+        self.assertEqual(self.drill(), 1)
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["reason"]), ("not_tested", "box_unavailable"))
+        self.assertEqual(run["headline"], "Not tested. Box could not be reached.")
+        self.assertIn("box       not reached: Box did not answer in 900 s", "\n".join(self.lines))
+        self.assertFalse(run["report_saved"])                      # and the report waited as long, once
+        self.assertTrue(2 * 870 <= self.clock.now <= 2 * 900, self.clock.now)
+        self.assertEqual(self.bench.restores, 1)                   # only the test's own: the bench wasn't touched
+
+    def test_sign_in_refused(self):
+        self.send()
+        for status in (401, 403, 404):
+            with self.subTest(status):
+                shutil.rmtree(os.path.join(settings.BASE, "runs"), ignore_errors=True)
+                self.box.outage = lambda: status
+                self.assertEqual(self.drill(), 1)
+                [run] = self.runs()
+                self.assertEqual((run["verdict"], run["reason"]), ("not_tested", "box_signin"))
+                self.assertEqual(self.clock.slept, [])             # at once, without waiting
+
+    def test_a_missed_backup(self):
+        self.send()                                                # yesterday afternoon's, by hand
+        taken = settings.unstamp(self.manifest["backup_id"])
+        self.now = taken + dt.timedelta(hours=13)
+        self.config(backup_at=(taken + dt.timedelta(hours=10)).strftime("%H:%M"))
+        self.assertEqual(self.drill(), 0)
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["reason"], run["headline"]), ("no_backup", "none_arrived", "No backup arrived."))
+        self.assertEqual(self.clock.slept, [300])                  # it looked once more, 5 minutes later
+        self.assertEqual((run["attempts"], self.bench.restores), ([], 1))
+
+    def test_late_by_minutes(self):
+        self.clock.on_sleep = lambda seconds: self.send() if seconds == 300 else None
+        self.assertEqual(self.drill(), 0, self.lines)
+        self.assertEqual(self.runs()[0]["verdict"], "recoverable", self.lines)
+        self.assertEqual(self.clock.slept, [300])
+
+    def test_manifest_late_by_minutes(self):
+        self.send()
+        [m] = [i for i, f in self.box.files.items() if f["name"] == "manifest.json"]
+        manifest = self.box.files.pop(m)
+        self.clock.on_sleep = lambda seconds: self.box.files.update({m: manifest})
+        self.drill()
+        self.assertEqual(self.runs()[0]["verdict"], "recoverable", self.lines)
+
+    def test_unfinished_upload(self):
+        self.send()                                                # 27 hours old when the drill runs
+        taken = settings.unstamp(self.manifest["backup_id"])
+        self.now = taken + dt.timedelta(hours=27)
+        due = taken + dt.timedelta(hours=24)
+        self.config(backup_at=due.strftime("%H:%M"))
+        backups = self.box.folder_named("restore-drill", "backups")
+        self.box.add_file("memos.dump", self.box.add_folder(settings.stamp(due + dt.timedelta(seconds=3)), backups), b"x")
+        self.drill()
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["reason"]), ("no_backup", "unfinished_upload"))
+        self.assertEqual(run["headline"], "No backup arrived. An upload started but did not finish.")
+        self.assertEqual(self.clock.slept, [300])
+
+    def config(self, **values):
+        settings.write_json(settings.config_path(), {**settings.load_config(), **values})
+
+
+class Rehearse(Night):
+    def setUp(self):
+        super().setUp()
+        self.send()
+
+    def contents(self):
+        return json.dumps([self.box.folders, {i: {**f, "data": f["data"].hex()} for i, f in self.box.files.items()}])
+
+    def rehearse(self, pretend):
+        before, self.asked = self.contents(), len(self.box.requests)
+        code = self.drill("--pretend", pretend, kind="rehearsal")
+        [run] = self.runs()
+        self.assertEqual(self.contents(), before)                  # pretending writes nothing to Box
+        self.assertEqual((run["kind"], run["planted"], run["report_saved"]), ("rehearsal", pretend, None))
+        self.assertEqual(code, 1 if run["verdict"] == "not_tested" else 0)
+        return run
+
+    def test_box_down(self):
+        run = self.rehearse("box_down")
+        self.assertEqual(run["headline"], "Not tested. Box could not be reached.")
+        self.assertEqual(self.box.requests[self.asked:], [])     # Box isn't even asked
+        self.assertEqual(self.bench.restores, 1)
+
+    def test_no_backup(self):
+        run = self.rehearse("no_backup")
+        self.assertEqual((run["headline"], run["reason"]), ("No backup arrived.", "none_arrived"))
+        self.assertEqual(run["started_at"], ledger.iso(self.now))  # only the backup's clock moves on
+        self.assertEqual(self.bench.restores, 1)
+
+    def test_bench_open(self):
+        run = self.rehearse("bench_open")
+        self.assertEqual(run["headline"], "Not tested. The test machine was not offline.")
+        [attempt] = run["attempts"]
+        self.assertTrue(attempt["wipe"]["marker_gone"])            # the wipe was real
+        self.assertEqual(attempt["isolation"], {"internet": "open", "connections": 0})
+        self.assertEqual(self.bench.files(), [])                   # nothing sent to a bench that isn't offline
+        self.assertIn("planted", "\n".join(self.lines))
+
+    def test_never_the_headline_or_a_night(self):
+        self.rehearse("bench_open")
+        with mock.patch.object(settings, "now", return_value=self.now):
+            state = web.state()
+        self.assertEqual((state["headline"], state["nights"]), ("Nothing has been tested yet.", []))
+
+
+class Report(Night):
+    def setUp(self):
+        super().setUp()
+        self.send()
+
+    def reports(self):
+        folder = self.box.folder_named("restore-drill", "reports")
+        return sorted(f["name"] for f in self.box.files.values() if f["parent"] == folder)
+
+    def test_saved(self):
+        self.drill()
+        [run] = self.runs()
+        self.assertTrue(run["report_saved"])
+        self.assertEqual(self.reports(), [run["run_id"] + ".md"])
+        [report] = [f["data"].decode() for f in self.box.files.values() if f["name"] == run["run_id"] + ".md"]
+        self.assertEqual(report, ledger.markdown(run))
+        self.assertNotIn(helpers.SECRET_WORD, report)
+
+    def test_box_fails_at_the_end(self):
+        original = night.bench_client.attempt
+
+        def attempt():
+            answer = original()
+            self.box.outage = lambda: 500                          # Box goes down while the bench works
+            return answer
+        with mock.patch.object(night.bench_client, "attempt", attempt):
+            self.assertEqual(self.drill(), 0)
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["report_saved"]), ("recoverable", False))
+        self.assertEqual(self.reports(), [])
+        with mock.patch.object(settings, "now", return_value=self.now):
+            self.assertTrue(web.state()["report_saved"] is False)
+        self.box.outage = lambda: None
+        self.drill()                                               # the next run saves the missing report
+        first, second = self.runs()
+        self.assertEqual((first["verdict"], first["report_saved"], second["report_saved"]), ("recoverable", True, True))
+        self.assertEqual(self.reports(), sorted([first["run_id"] + ".md", second["run_id"] + ".md"]))
+
+    def test_second_chance_saves_the_missing_report(self):
+        self.box.outage = lambda: 500
+        helpers.use(self, {"RD_BOX_PATIENCE_S": "5"})
+        self.now = settings.unstamp(self.manifest["backup_id"]) + dt.timedelta(hours=1)
+        self.drill(kind="nightly")                                 # Box is down from the start: Not tested
+        self.box.outage = lambda: None
+        self.drill(kind="second_chance")                           # tries again, and succeeds
+        nightly, second = self.runs()
+        self.assertEqual((nightly["verdict"], second["verdict"]), ("not_tested", "recoverable"))
+        self.now += dt.timedelta(minutes=10)
+        ledger.save({**second, "report_saved": False})             # as if Box failed at its end
+        restores = self.bench.restores
+        self.assertEqual(self.drill(kind="second_chance"), 0)      # already done tonight: no bench, but the report
+        self.assertEqual(self.bench.restores, restores)
+        self.assertEqual(len(self.runs()), 2)
+        self.assertTrue(self.runs()[1]["report_saved"])
+        self.assertIn(second["run_id"] + ".md", self.reports())
+
+    def test_a_later_unfinished_upload_is_in_the_report(self):
+        backups = self.box.folder_named("restore-drill", "backups")
+        later = settings.stamp(settings.unstamp(self.manifest["backup_id"]) + dt.timedelta(minutes=30))
+        self.box.add_file("memos.dump", self.box.add_folder(later, backups), b"x")
+        self.drill()
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["later_unfinished"]), ("recoverable", [later]), self.lines)
+        [report] = [f["data"].decode() for f in self.box.files.values() if f["name"] == run["run_id"] + ".md"]
+        self.assertIn(f"- A later upload did not finish: {later}", report)
+        with mock.patch.object(settings, "now", return_value=self.now):
+            self.assertNotIn(later, json.dumps(web.state()))           # the report only, not the page
+
+    def test_two_runs_in_one_second(self):
+        self.drill()
+        self.drill()
+        first, second = self.runs()
+        self.assertEqual(second["run_id"], first["run_id"] + "-2")
+        self.assertEqual(self.reports(), sorted([first["run_id"] + ".md", second["run_id"] + ".md"]))
+
+
+class Killed(BaseException):
+    """Stands in for a kill: nothing after it is written, not even by finally."""
+
+
+class KilledAtEveryStage(Night):
+    def setUp(self):
+        super().setUp()
+        self.send()
+
+    def kill(self, where, name, *argv, kind="manual"):
+        real_save, killed = ledger.save, []
+
+        def save(run):
+            if not killed:
+                real_save(run)
+
+        def boom(*args, **kwargs):
+            killed.append(1)
+            raise Killed()
+        with mock.patch.object(where, name, boom), mock.patch.object(ledger, "save", save), self.assertRaises(Killed):
+            self.drill(*argv, kind=kind)
+
+    def test_each_stage(self):
+        stages = [(night.box, "backups"), (night, "download"), (night.bench_client, "wipe_and_isolate"),
+                  (night.bench_client, "send_files"), (night.bench_client, "attempt")]
+        for where, name in stages:
+            with self.subTest(name):
+                shutil.rmtree(os.path.join(settings.BASE, "runs"), ignore_errors=True)
+                self.now += dt.timedelta(minutes=1)                # new run IDs, so new report names
+                self.kill(where, name)
+                [killed] = self.runs()
+                self.assertEqual(killed["state"], "running")
+                self.drill()
+                killed, after = self.runs()
+                self.assertEqual((killed["state"], killed["verdict"], killed["reason"]),
+                                 ("done", "not_tested", "interrupted"), name)
+                self.assertEqual(after["verdict"], "recoverable", self.lines)
+                self.assertTrue(killed["report_saved"])            # the next run saved its report too
+
+    def test_during_the_pause(self):
+        self.kill(self.clock, "sleep", "--pause", "90", kind="rehearsal")
+        self.drill()
+        self.assertEqual([r["reason"] for r in self.runs()], ["interrupted", "ok"])
+
+    def test_while_the_report_is_saved(self):
+        self.kill(ledger, "save_report")
+        [run] = self.runs()
+        self.assertEqual((run["state"], run["verdict"], run["report_saved"]), ("done", "recoverable", False))
+        self.drill()
+        first, _ = self.runs()
+        self.assertEqual((first["verdict"], first["report_saved"]), ("recoverable", True))     # verdict kept
+
+
+class Schedule(unittest.TestCase):
+    """night.main with the drill itself stood in: which runs go ahead, and what they leave behind."""
+
+    def setUp(self):
+        self.box = helpers.SmallBox(self)
+        self.dir = helpers.workdir(self)
+        helpers.use(self, {"RD_BASE": os.path.join(self.dir, "rd-data"), "RD_BOX_PATIENCE_S": "1",
+                           "RD_BOX_FIRST_WAIT_S": "0.01", "RD_BOX_LONGEST_WAIT_S": "0.05"})
+        patcher = mock.patch.object(settings, "SPRITE_ENV", helpers.sprite_env(self.dir))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.config(timezone="UTC")
+        self.drilled, self.result = [], ("recoverable", "ok")
+
+        def drill(run, pretend=None):
+            self.drilled.append((run["kind"], pretend))
+            run["verdict"], run["reason"] = self.result
+        patcher = mock.patch.object(night, "drill", drill)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.clock = helpers.FakeTime()
+
+    def config(self, **values):
+        settings.write_json(settings.config_path(), {"clean_checkpoint": "v1", "backup_at": "02:00",
+                                                     "drill_at": "05:00", **values})
+
+    def main(self, at, *argv):
+        with mock.patch.object(settings, "now", return_value=utc(at)), mock.patch.object(night, "time", self.clock), \
+                redirect_stdout(io.StringIO()) as out:
+            code = night.main(list(argv))
+        self.lines = out.getvalue().splitlines()
+        return code
+
+    def earlier(self, kind, started, verdict_="recoverable", reason="ok", state="done"):
+        """A run of KIND that started at STARTED (UTC, or with its own offset)."""
+        start = utc(started)
+        run = {"format": 1, "run_id": settings.stamp(start), "kind": kind, "state": state,
+               "started_at": ledger.iso(start.astimezone(dt.timezone.utc)), "verdict": verdict_, "reason": reason,
+               "attempts": []}
+        ledger.save(run)
+        return run
+
+    def runs(self):
+        return [run for _, run in reversed(list(ledger._records()))]
+
+    def test_second_chance_after_a_verdict(self):
+        self.earlier("nightly", "2027-01-02T05:00:02")
+        self.assertEqual(self.main("2027-01-02T06:07:00", "--kind", "second_chance"), 0)
+        self.assertEqual(self.drilled, [])
+        self.assertEqual(len(self.runs()), 1)                   # no record of its own
+        self.assertEqual(helpers.calls(self.dir)[0], ["keep-awake", "--for", "15m"])
+        self.assertNotIn(["sprite", "restore", "drill-bench", "v1"], helpers.calls(self.dir))
+
+    def test_second_chance_after_each_other_verdict(self):
+        for verdict_, reason in (("broken", "restore_failed"), ("no_backup", "none_arrived"),
+                                 ("looks_wrong", "looks_wrong")):
+            with self.subTest(verdict_):
+                shutil.rmtree(os.path.join(settings.BASE, "runs"), ignore_errors=True)
+                self.earlier("nightly", "2027-01-02T05:00:02", verdict_, reason)
+                self.assertEqual(self.main("2027-01-02T06:07:00", "--kind", "second_chance"), 0)
+                self.assertEqual(self.drilled, [])
+
+    def test_second_chance_after_not_tested(self):
+        self.earlier("nightly", "2027-01-02T05:00:02", "not_tested", "box_unavailable")
+        self.assertEqual(self.main("2027-01-02T06:07:00", "--kind", "second_chance"), 0)
+        self.assertEqual(self.drilled, [("second_chance", None)])
+
+    def test_second_chance_twice(self):
+        self.earlier("nightly", "2027-01-02T05:00:02", "not_tested", "box_unavailable")
+        self.earlier("second_chance", "2027-01-02T06:07:01")          # a late catch-up must not run it again
+        self.main("2027-01-02T06:40:00", "--kind", "second_chance")
+        self.assertEqual(self.drilled, [])
+
+    def test_second_chance_after_a_killed_nightly(self):
+        self.earlier("nightly", "2027-01-02T05:00:02", None, None, state="running")
+        self.main("2027-01-02T06:07:00", "--kind", "second_chance")
+        self.assertEqual(self.drilled, [("second_chance", None)])
+        killed = self.runs()[0]
+        self.assertEqual((killed["state"], killed["verdict"], killed["reason"]), ("done", "not_tested", "interrupted"))
+
+    def test_yesterday_does_not_count(self):
+        self.earlier("nightly", "2027-01-01T05:00:02")
+        self.earlier("second_chance", "2027-01-02T01:59:59")            # before the latest 02:00: yesterday's night
+        self.main("2027-01-02T06:07:00", "--kind", "second_chance")
+        self.assertEqual(self.drilled, [("second_chance", None)])
+
+    def test_from_the_latest_two_oclock_on(self):
+        self.earlier("nightly", "2027-01-02T02:00:00")
+        self.main("2027-01-02T06:07:00", "--kind", "second_chance")
+        self.assertEqual(self.drilled, [])
+
+    def test_by_hand_does_not_count(self):
+        for kind in ("manual", "rehearsal", "gate", "wipe_check"):
+            self.earlier(kind, "2027-01-02T05:30:00")
+        self.main("2027-01-02T06:07:00", "--kind", "second_chance")
+        self.assertEqual(self.drilled, [("second_chance", None)])
+
+    def test_tonight_in_another_zone(self):
+        # 02:00 in Auckland is 13:00 UTC the day before, in its summer: that night began on 1 January, UTC
+        self.config(timezone="Pacific/Auckland")
+        self.earlier("nightly", "2027-01-01T16:00:02")                # 05:00:02 on 2 January, in Auckland
+        self.main("2027-01-01T17:07:00", "--kind", "second_chance")
+        self.assertEqual(self.drilled, [])
+        shutil.rmtree(os.path.join(settings.BASE, "runs"))
+        self.earlier("nightly", "2027-01-01T12:59:00")                # 01:59 there: the night before
+        self.main("2027-01-01T17:07:00", "--kind", "second_chance")
+        self.assertEqual(self.drilled, [("second_chance", None)])
+
+    def test_tonight_across_summer_time(self):
+        # London's clocks go from 01:00 to 02:00 on 28 March 2027; New York's from 02:00 to 03:00 on 14 March,
+        # so 02:00 doesn't happen there that night
+        for zone, nightly, second in (("Europe/London", "2027-03-28T04:00:02", "2027-03-28T05:07:00"),
+                                      ("America/New_York", "2027-03-14T09:00:02", "2027-03-14T10:07:00")):
+            with self.subTest(zone):
+                shutil.rmtree(os.path.join(settings.BASE, "runs"), ignore_errors=True)
+                self.config(timezone=zone)
+                self.earlier("nightly", nightly)                          # 05:00:02 in summer time
+                self.main(second, "--kind", "second_chance")
+                self.assertEqual(self.drilled, [])
+
+    def test_the_nightly_always_runs(self):
+        self.earlier("nightly", "2027-01-02T05:00:02")
+        self.main("2027-01-02T05:30:00", "--kind", "nightly")
+        self.assertEqual(self.drilled, [("nightly", None)])
+
+    def test_a_killed_run_is_marked_when_the_next_starts(self):
+        killed = self.earlier("manual", "2027-01-02T03:00:00", None, None, state="running")
+        self.assertEqual(self.main("2027-01-02T05:00:02", "--kind", "nightly"), 0)
+        [old, new] = self.runs()
+        self.assertEqual(old["run_id"], killed["run_id"])
+        self.assertEqual((old["state"], old["verdict"], old["reason"]), ("done", "not_tested", "interrupted"))
+        self.assertEqual((new["kind"], new["state"], new["verdict"]), ("nightly", "done", "recoverable"))
+
+    def test_not_while_another_drill_runs(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RD_")} | {"RD_BASE": settings.BASE}
+        holder = subprocess.Popen([sys.executable, "-c", "import time\nfrom agent import ledger\n"
+                                   "with ledger.lock():\n    r = ledger.open_run('manual')\n    print(flush=True)\n"
+                                   "    time.sleep(60)"], cwd=helpers.ROOT, env=env, stdout=subprocess.PIPE)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        holder.stdout.readline()
+        self.assertEqual(self.main("2027-01-02T05:00:02", "--kind", "nightly"), 1)
+        self.assertIn("another drill is running", "\n".join(self.lines))
+        self.assertEqual(self.drilled, [])
+        [live] = self.runs()
+        self.assertEqual((live["kind"], live["state"]), ("manual", "running"))       # left alone
+
+    def test_wrong_use(self):
+        for argv in (["--kind", "rehearsal", "--pretend", "everything_fine"], ["--kind", "nightly", "--pretend", "box_down"],
+                     ["--kind", "second_chance", "--pretend", "no_backup"], ["--kind", "wipe_check"],
+                     ["--kind", "manual", "--pause", "90"], ["--kind", "nightly", "--pause", "90"],
+                     ["--kind", "rehearsal", "--pause", "0"], ["--kind", "rehearsal", "--pause", "-5"],
+                     ["--kind", "rehearsal", "--pause", "x"]):
+            with self.subTest(argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                self.main("2027-01-02T05:00:02", *argv)
+            self.assertEqual(caught.exception.code, 2)
+        self.assertEqual((self.runs(), self.drilled, helpers.calls(self.dir)), ([], [], []))
+
+    def test_a_pause_in_a_rehearsal(self):
+        during = []
+        self.clock.on_sleep = lambda s: during.append((s, list(helpers.calls(self.dir)), self.runs()[0]["state"]))
+        self.assertEqual(self.main("2027-01-02T09:00:00", "--kind", "rehearsal", "--pause", "90"), 0)
+        [(seconds, calls, state)] = during
+        self.assertEqual((seconds, calls, state), (90, [["keep-awake", "--for", "15m"]], "running"))   # held awake
+        self.assertEqual(helpers.calls(self.dir)[-1], ["keep-awake", "--release"])
+        self.assertEqual(self.drilled, [("rehearsal", None)])
+        self.assertIn("pause     90 s", "\n".join(self.lines))
 
 
 class BenchAnswers(unittest.TestCase):

@@ -1,6 +1,7 @@
 """The drill: python3 -m agent.night --kind manual. Download, prove the wipe and the isolation, restore, check,
 decide. Code decides the verdict (agent/verdict.py)."""
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -41,7 +42,7 @@ def last_proven():
     return "found", {"backup_id": backup_id, "taken_at": taken_at}
 
 
-def drill(run):
+def drill(run, pretend=None):
     """Fills RUN as the drill goes. The verdict is set at every stop, so a missing result is never a pass."""
     night = {"interrupted": False, "box": None, "last_proven": None, "arrival": None, "download": None,
              "bench": None, "checks": [], "photo_list": False, "last_proven_fails_too": False,
@@ -51,29 +52,32 @@ def drill(run):
         run["verdict"], run["reason"] = verdict.decide(night)
 
     night["last_proven"], proven = last_proven()
-    run["last_proven"] = proven and {**proven, "tried_tonight": False}
+    run["last_proven"] = {**proven, "tried_tonight": False} if proven else \
+        {"unreadable": True} if night["last_proven"] == "unreadable" else None    # never "none proven" for it
     run["stage"] = "box"
-    try:
-        folders = box.backups()
-        night["box"] = "ok"
-    except box.BoxSignin as e:
-        night["box"] = "signin"
-        print(f"box       refused: {e}")
-        return stop()
-    except box.BoxError as e:
-        night["box"] = "unavailable"
-        print(f"box       not reached: {e}")
-        return stop()
-    if night["last_proven"] == "unreadable":
+    folders = _backups(night, pretend)
+    if folders is None or night["last_proven"] == "unreadable":
         return stop()
     finished = [f for f in folders if f.finished]
     print(f"box       {len(finished)} finished backup{'s' if len(finished) != 1 else ''}"
           + (f", newest {finished[0].backup_id}" if finished else ""))
-    night["arrival"], backup = verdict.arrived(folders, settings.now())
-    if not backup:
-        print(f"arrived   {night['arrival']} since {ledger.iso(verdict.due(settings.now()))}")
-        return stop()
+    later = datetime.timedelta(days=3 if pretend == "no_backup" else 0)      # pretend that today is 3 days on
+    if pretend == "no_backup":
+        print("pretend   today is taken as three days later, on purpose (planted)")
+    night["arrival"], backup = verdict.arrived(folders, settings.now() + later)
+    if not backup:                             # a backup that finishes a few minutes late still counts
+        print(f"arrived   {night['arrival']} since {ledger.iso(verdict.due(settings.now() + later))}; "
+              f"looking again in {settings.LATE_BACKUP_S:g} s")
+        time.sleep(settings.LATE_BACKUP_S)
+        folders = _backups(night, pretend)
+        if folders is None:
+            return stop()
+        night["arrival"], backup = verdict.arrived(folders, settings.now() + later)
+        if not backup:
+            print(f"arrived   {night['arrival']}, also {settings.LATE_BACKUP_S:g} s later")
+            return stop()
     run["backup_id"] = backup.backup_id
+    run["later_unfinished"] = [f.backup_id for f in folders if not f.finished and f.backup_id > backup.backup_id]
     run["stage"] = "download"
     work = tempfile.mkdtemp(dir=_work_folder())
     try:
@@ -85,7 +89,7 @@ def drill(run):
         print("download  3 files, SHA-1 and SHA-256 match")
         run["stage"] = "bench"
         for _ in range(2):
-            night["bench"], night["checks"] = try_backup(run, backup, manifest, work)
+            night["bench"], night["checks"] = try_backup(run, backup, manifest, work, pretend)
             stop()
             if run["reason"] not in RETRY:
                 break
@@ -97,6 +101,26 @@ def drill(run):
                                                ("download_s", "restore_db_s", "unpack_files_s", "checks_s")), 1)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _backups(night, pretend):
+    """Box's backup folders, or None if Box can't be read; night["box"] says which."""
+    if pretend == "box_down":
+        print("pretend   Box is taken as down, on purpose (planted)")
+        night["box"] = "unavailable"
+        return None
+    try:
+        folders = box.backups()
+    except box.BoxSignin as e:
+        night["box"] = "signin"
+        print(f"box       refused: {e}")
+        return None
+    except box.BoxError as e:
+        night["box"] = "unavailable"
+        print(f"box       not reached: {e}")
+        return None
+    night["box"] = "ok"
+    return folders
 
 
 def _work_folder():
@@ -176,7 +200,7 @@ def _counts(tables):
             and all(isinstance(t, dict) and type(t.get("rows")) is int and t["rows"] >= 0 for t in tables.values()))
 
 
-def try_backup(run, backup, manifest, work):
+def try_backup(run, backup, manifest, work, pretend=None):
     """One try on a freshly wiped bench: (bench outcome, checks)."""
     attempt = {"backup_id": backup.backup_id, "recipe_origin": "default", "wipe": None, "isolation": None,
                "checks": [], "timings": {}}
@@ -185,7 +209,7 @@ def try_backup(run, backup, manifest, work):
     if not checkpoint:
         print("STOP: clean_checkpoint is not set in config.json. Run update_bench first.")
         return "wipe_not_proven", []
-    problem = bench_client.wipe_and_isolate(attempt, checkpoint)
+    problem = bench_client.wipe_and_isolate(attempt, checkpoint, pretend)
     if problem:
         return {"wipe_not_proven": "wipe_not_proven", "bench_not_isolated": "not_isolated"}[problem], []
     try:
@@ -206,20 +230,61 @@ def try_backup(run, backup, manifest, work):
     return "ok", attempt["checks"]
 
 
-def main(argv):
+def already_done(kind):
+    """True for the 06:07 run if tonight's scheduled drill already has a verdict other than Not tested."""
+    return kind == "second_chance" and ledger.done_tonight(settings.now())
+
+
+def _arguments(argv):
     parser = argparse.ArgumentParser(prog="agent.night")
     parser.add_argument("--kind", required=True, choices=[k for k in ledger.KINDS if k != "wipe_check"])
+    parser.add_argument("--pretend", choices=["box_down", "no_backup", "bench_open"],
+                        help="rehearse a bad night, labelled as planted; nothing is written to Box")
+    parser.add_argument("--pause", type=int, metavar="SECONDS", help="rehearsals only: wait this long first, held awake")
     args = parser.parse_args(argv)
+    if args.pretend and args.kind in ledger.SCHEDULED:
+        parser.error("--pretend is not allowed in a scheduled drill")
+    if args.pause is not None and (args.kind != "rehearsal" or args.pause <= 0):
+        parser.error("--pause is for rehearsals only, and must be more than 0 seconds")
+    return args
+
+
+def main(argv):
+    args = _arguments(argv)
     with settings.Awake():
-        run = ledger.open_run(args.kind)
-        run["verdict"], run["reason"] = "not_tested", "interrupted"     # unless we get further
         try:
-            drill(run)
-        finally:                                   # always finished, so an old success can't stay the newest
-            run["stage"] = "report"
-            run["headline"] = verdict.headline(run)
-            run["state"], run["finished_at"] = "done", ledger.iso(settings.now())
-            ledger.save(run)
+            with ledger.lock():
+                return _night(args)
+        except ledger.Locked as e:
+            print(f"STOP: {e}. Nothing was done.")
+            return 1
+
+
+def _night(args):
+    ledger.mark_interrupted()
+    if already_done(args.kind):
+        print("already done: tonight's scheduled drill has a verdict")
+        ledger.save_missing_reports()
+        return 0
+    run = ledger.open_run(args.kind)
+    run.update(verdict="not_tested", reason="interrupted",       # unless we get further
+               planted=args.pretend, report_saved=None if args.pretend else False)
+    ledger.save(run)
+    try:
+        if args.pause:
+            print(f"pause     {args.pause} s (rehearsal)")
+            time.sleep(args.pause)
+        drill(run, args.pretend)
+    finally:                                   # always finished, so an old success can't stay the newest
+        run["stage"] = "report"
+        run["headline"] = verdict.headline(run)
+        run["state"], run["finished_at"] = "done", ledger.iso(settings.now())
+        ledger.save(run)
+    if not args.pretend:                       # a rehearsed bad night writes nothing to Box
+        run["report_saved"] = ledger.save_report(run)
+        ledger.save(run)
+        if run["report_saved"]:
+            ledger.save_missing_reports()
     seconds = run.get("recover_seconds")
     print(f"verdict   {run['verdict']}    {run['reason']}" + (f"    {seconds:g} s" if seconds is not None else ""))
     return 1 if run["verdict"] == "not_tested" else 0

@@ -154,6 +154,9 @@ def wipe_and_isolate(attempt, checkpoint, pretend=None):
         return "wipe_not_proven"
     # Judged from the same answer that proved the wipe, so nothing can change in between.
     internet, links = answer.get("internet"), answer.get("connections")
+    if pretend == "bench_open":
+        print("pretend     the test machine is taken as online, on purpose (planted)")
+        internet = "open"
     if internet in ("blocked", "open") and type(links) is int:
         attempt["isolation"] = {"internet": internet, "connections": links}
     isolated = internet == "blocked" and links == 0 and type(links) is int
@@ -233,7 +236,12 @@ def main(argv):
     parser.add_argument("--pretend", choices=["no_wipe"], help="skip the restore, to check that it is caught")
     args = parser.parse_args(argv)
     with settings.Awake():
-        return prove(args.pretend)
+        try:
+            with ledger.lock():                    # never two wipes at once, nor a wipe during a drill
+                return prove(args.pretend)
+        except ledger.Locked as e:
+            print(f"STOP: {e}. Nothing was done.")
+            return 1
 
 
 if __name__ == "__main__":

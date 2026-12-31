@@ -56,6 +56,8 @@ ATTEMPT_PATIENCE_S = float(_get("ATTEMPT_PATIENCE_S", "900"))  # a restore and i
 # Box, through Fly's connection. The address is looked up in GATEWAY_URL for every call.
 BOX_ROOT = _get("BOX_ROOT", "restore-drill")
 BOX_PATIENCE_S = float(_get("BOX_PATIENCE_S", "900"))     # Box down or renewing its sign-in
+LATE_BACKUP_S = float(_get("LATE_BACKUP_S", "300"))       # no backup yet: look once more, this much later
+SECOND_CHANCE_AT = "06:07"                                # the second-chance schedule, in config.json's zone
 BOX_FIRST_WAIT_S = float(_get("BOX_FIRST_WAIT_S", "2"))   # then 4, 8 ... up to BOX_LONGEST_WAIT_S
 BOX_LONGEST_WAIT_S = float(_get("BOX_LONGEST_WAIT_S", "30"))
 BOX_TIMEOUT_S = float(_get("BOX_TIMEOUT_S", "120"))       # one request, uploads included

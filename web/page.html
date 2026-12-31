@@ -15,20 +15,31 @@
   li { padding: .3rem 0; border-bottom: 1px solid rgba(127, 127, 127, .25); display: flex; justify-content: space-between; }
   .pass { color: var(--ok); } .fail, .error { color: var(--bad); } .not_checked { color: var(--dim); }
   .small { color: var(--dim); font-size: .85rem; }
+  .warn { color: var(--bad); font-weight: 600; }
+  h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
   [hidden] { display: none; }
 </style>
 </head>
 <body>
 <div class="badge" id="planted"{{planted_hidden}}>Planted by us for the demo</div>
+<p class="warn" id="overdue"{{overdue_hidden}}>The drill is overdue: no scheduled drill has run for more than a day.</p>
 <h1 id="headline">{{headline}}</h1>
 <p class="sub" id="sub"></p>
 <ul id="checks"></ul>
 <p class="small" id="stages"></p>
 <p class="small" id="when"></p>
+<p class="small" id="report"{{report_hidden}}>Report not saved yet.</p>
+<p class="small" id="next"></p>
+<h2 id="nights-title" hidden>Nights</h2>
+<ul id="nights"></ul>
 <p class="small">Every night this restores the newest backup of a notes app on a wiped computer with no internet,
   checks it, and says whether the data could be recovered.</p>
 <script>
   const WORDS = {pass: "yes", fail: "no", not_checked: "not checked", error: "no result"};
+  const VERDICTS = {recoverable: "Recoverable. Photos not opened.", looks_wrong: "Restores, but looks wrong.",
+                    broken: "Broken.", no_backup: "No backup arrived.", not_tested: "Not tested."};
+  const CLASSES = {recoverable: "pass", looks_wrong: "fail", broken: "fail", no_backup: "fail", not_tested: "error"};
+  const when = (t) => t.replace("T", " ").replace(/:\d\dZ$/, " UTC");
   const $ = (id) => document.getElementById(id);
 
   function show(s) {
@@ -57,6 +68,22 @@
     }
     $("stages").textContent = (s.stages || []).map((t) => `${t.name} ${t.seconds.toFixed(1)} s`).join(" · ");
     $("when").textContent = s.finished_at ? `Checked ${s.finished_at.replace("T", " ").replace("Z", " UTC")}.` : "";
+    $("overdue").hidden = !s.overdue;
+    $("report").hidden = s.report_saved !== false;
+    $("next").textContent = s.next_run_at ? `Next drill: ${when(s.next_run_at)}.` : "";
+    const nights = $("nights");
+    nights.replaceChildren();
+    for (const n of s.nights || []) {
+      const li = document.createElement("li");
+      const day = document.createElement("span");
+      const said = document.createElement("span");
+      day.textContent = when(n.time) + (n.kind === "second_chance" ? " (second chance)" : "");
+      said.textContent = VERDICTS[n.verdict] || "Could not be read.";
+      said.className = CLASSES[n.verdict] || "error";
+      li.append(day, said);
+      nights.append(li);
+    }
+    $("nights-title").hidden = !(s.nights || []).length;
   }
 
   async function refresh() {

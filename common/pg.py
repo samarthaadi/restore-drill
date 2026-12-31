@@ -26,19 +26,29 @@ DATA_LINE = re.compile(r"^(?:[\w:<>/. -]*: )?(?:CONTEXT|DETAIL):")      # also a
 # A row value quoted in an error: after the message's colon (invalid input syntax, malformed array literal,
 # date/time field value out of range, ...), or in 'value "..." is out of range'. Identifiers such as
 # role "memos" or table "memo" are quoted too, but never after ': ' or 'value '.
-VALUE = re.compile(r'(: |\bvalue )".*"')
+# A value can hold quotes and go on over several lines, so its end can't be found: everything from its opening
+# quote to the end of the line goes, and so do the lines after it, up to the next message.
+VALUE = re.compile(r'(: |\bvalue )".*')
+RANGE = re.compile(r'" is out of range for type (integer|smallint|bigint|numeric|real|double precision)$')
+# The start of a new message. Lines after a data line belong to it until one of these comes.
+MESSAGE = re.compile(r"^(?:(?:pg_restore|pg_dump|psql)\S*: |(?:ERROR|WARNING|FATAL|PANIC|NOTICE|HINT|INFO|LOG"
+                     r"|STATEMENT|error|warning|fatal): )")
 
 
 def scrub(text):
-    """Text from Postgres without row data: no CONTEXT or DETAIL lines (nor the lines that continue them), no
-    COPY data lines (they hold a tab), and no row value quoted in an error."""
+    """Text from Postgres without row data: no CONTEXT or DETAIL lines, no COPY data lines (they hold a tab), no
+    row value quoted in an error, and none of the lines that continue them, up to the next message."""
     kept, dropping = [], False
     for line in text.splitlines():
         if DATA_LINE.match(line) or "\t" in line:
             dropping = True
-        elif not (dropping and line[:1] in (" ", "\t")):
-            dropping = False
-            kept.append(VALUE.sub(r"\1(value removed)", line))
+        elif not dropping or MESSAGE.match(line):
+            value, out_of_range = VALUE.search(line), RANGE.search(line)
+            dropping = bool(value)
+            if value:
+                line = line[:value.end(1)] + "(value removed)" + (
+                    f" is out of range for type {out_of_range[1]}" if out_of_range else "")
+            kept.append(line)
     return "\n".join(kept)
 
 

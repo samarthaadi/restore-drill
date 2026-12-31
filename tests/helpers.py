@@ -133,6 +133,23 @@ class Quiet(BaseHTTPRequestHandler):
             pass
 
 
+class FakeTime:
+    """Stands in for the time module where a module waits: the clock moves only when someone sleeps.
+    on_sleep(seconds), if set, is called after each sleep."""
+
+    def __init__(self):
+        self.now, self.slept, self.on_sleep = 0.0, [], None
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep(seconds)
+
+
 class Fixed:
     """A tiny HTTP server in this process that gives the same answer to every GET."""
 
@@ -239,6 +256,9 @@ class SmallBox:
     "drop": True (the connection ends with no answer). The first one that matches a request is used up.
     lose_reply: this many next uploads are stored, then the connection ends with no answer.
     damage: this many next downloads have one byte changed.
+    outage: called for every request to Box; a status it gives (500 is the sign-in being renewed) is the answer.
+    refuse: "replace" and "rename" in it answer those with 403, as the "add only" rule would. As on Fly, a refused
+    replace with a large body (over 64 KB) gets 502 instead, because it is refused before the body is read.
     """
 
     def __init__(self, test):
@@ -247,6 +267,7 @@ class SmallBox:
         self.files = {}
         self.ids = iter(range(1000, 10 ** 9))
         self.script, self.requests, self.lose_reply, self.damage = [], [], 0, 0
+        self.outage, self.refuse = (lambda: None), set()
 
         class Handler(Quiet):
             def handle_one_request(self):
@@ -306,6 +327,9 @@ class SmallBox:
             return self._json(h, 200, {"connections": self.connections, "restricted": [], "available": []})
         if not path.startswith("/box/"):
             return self._send(h, 404)
+        status = self.outage()
+        if status:
+            return self._send(h, status, b"gateway error: :oauth_unreachable" if status == 500 else b"")
         route, params = path[len("/box"):], urllib.parse.parse_qs(query)
         parts = route.strip("/").split("/")
         if h.command == "POST" and route == "/2.0/folders":
@@ -314,6 +338,10 @@ class SmallBox:
             return self._items(h, parts[2], params)
         if h.command == "POST" and route == "/upload/files/content":
             return self._upload(h, body)
+        if h.command == "POST" and parts[:2] == ["upload", "files"] and parts[3:] == ["content"]:
+            return self._replace(h, parts[2], body)
+        if h.command == "PUT" and parts[:2] == ["2.0", "files"] and len(parts) == 3:
+            return self._rename(h, parts[2], json.loads(body))
         if h.command == "GET" and parts[:2] == ["2.0", "files"] and parts[3:] == ["content"]:
             return self._download(h, parts[2])
         if h.command == "DELETE":
@@ -367,17 +395,49 @@ class SmallBox:
         self._json(h, 200, {"total_count": len(entries), "entries": entries[offset:offset + min(limit, 1000)],
                             "offset": offset, "limit": limit})
 
-    def _upload(self, h, body):
+    def _parts(self, h, body):
+        """(attributes, data) of a multipart upload, or None after answering a bad one."""
         message = email.message_from_bytes(b"Content-Type: " + h.headers["Content-Type"].encode() + b"\r\n\r\n" + body,
                                            policy=email.policy.HTTP)
         parts = [(p.get_param("name", header="content-disposition"), p.get_payload(decode=True))
                  for p in message.iter_parts()]
         if [name for name, _ in parts] != ["attributes", "file"]:
-            return self._json(h, 400, {"type": "error", "status": 400, "code": "bad_request",
-                                       "message": "attributes must come before file"})
-        attributes, data = json.loads(parts[0][1]), parts[1][1]
-        if h.headers.get("Content-MD5") != hashlib.sha1(data).hexdigest():
-            return self._json(h, 412, {"type": "error", "status": 412, "code": "sha1_mismatch"})
+            self._json(h, 400, {"type": "error", "status": 400, "code": "bad_request",
+                                "message": "attributes must come before file"})
+            return None
+        if h.headers.get("Content-MD5") != hashlib.sha1(parts[1][1]).hexdigest():
+            self._json(h, 412, {"type": "error", "status": 412, "code": "sha1_mismatch"})
+            return None
+        return json.loads(parts[0][1]), parts[1][1]
+
+    def _refused(self, h, what):
+        if what in self.refuse:
+            self._json(h, 403, {"type": "error", "status": 403, "code": "access_denied_insufficient_permissions"})
+            return True
+        return False
+
+    def _replace(self, h, file_id, body):
+        if file_id not in self.files:
+            return self._json(h, 404, {"type": "error", "status": 404, "code": "not_found"})
+        if "replace" in self.refuse and len(body) > 64 * 1024:
+            return self._json(h, 502, {"error": {"code": "internal_error"}})
+        found = self._parts(h, body)
+        if found and not self._refused(h, "replace"):
+            self.files[file_id].update(data=found[1], sha1=hashlib.sha1(found[1]).hexdigest())
+            self._json(h, 201, {"total_count": 1, "entries": [self._entry("file", file_id)]})
+
+    def _rename(self, h, file_id, request):
+        if file_id not in self.files:
+            return self._json(h, 404, {"type": "error", "status": 404, "code": "not_found"})
+        if not self._refused(h, "rename"):
+            self.files[file_id]["name"] = request["name"]
+            self._json(h, 200, self._entry("file", file_id))
+
+    def _upload(self, h, body):
+        found = self._parts(h, body)
+        if not found:
+            return
+        attributes, data = found
         parent = attributes["parent"]["id"]
         kind, i = self._same_name(attributes["name"], parent)
         if kind:

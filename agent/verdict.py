@@ -117,19 +117,41 @@ def decide(night):
     return next((verdict, reason) for verdict, reason, when in ROWS if when(v))
 
 
+def _at(day, clock, zone):
+    """CLOCK ("05:00") on DAY in ZONE, in UTC."""
+    hour, minute = (int(part) for part in clock.split(":"))
+    return datetime.datetime.combine(day, datetime.time(hour, minute), zone).astimezone(datetime.timezone.utc)
+
+
+def _zone(config):
+    return zoneinfo.ZoneInfo(config.get("timezone") or "UTC")
+
+
 def due(now):
     """The latest time at or before NOW when the backup should have run: backup_at in the configured zone."""
     if now.utcoffset() is None:
         raise ValueError("a time without a time zone")
     config = settings.load_config()
-    zone = zoneinfo.ZoneInfo(config.get("timezone") or "UTC")
-    hour, minute = (int(part) for part in (config.get("backup_at") or "02:00").split(":"))
+    zone = _zone(config)
     day = now.astimezone(zone).date()
     for back in (0, 1):
-        at = datetime.datetime.combine(day - datetime.timedelta(days=back), datetime.time(hour, minute), zone)
+        at = _at(day - datetime.timedelta(days=back), config.get("backup_at") or "02:00", zone)
         if at <= now:
-            return at.astimezone(datetime.timezone.utc)
+            return at
     raise AssertionError("unreachable")
+
+
+def next_run(now, done_tonight):
+    """When the next scheduled drill starts: today's drill_at, then the second chance unless tonight already has
+    a verdict, then tomorrow's drill_at. Days and hours are the configured zone's."""
+    config = settings.load_config()
+    zone = _zone(config)
+    day, drill_at = now.astimezone(zone).date(), config.get("drill_at") or "05:00"
+    if now < _at(day, drill_at, zone):
+        return _at(day, drill_at, zone)
+    if not done_tonight and now < _at(day, settings.SECOND_CHANCE_AT, zone):
+        return _at(day, settings.SECOND_CHANCE_AT, zone)
+    return _at(day + datetime.timedelta(days=1), drill_at, zone)
 
 
 def arrived(folders, now):
@@ -180,13 +202,18 @@ def _photos_open(run):
     return found[0] if found else None
 
 
-def loss_text(taken_at, now):
-    """What would be lost if the app broke NOW: since TAKEN_AT, rounded up to whole hours."""
+def loss_hours(taken_at, at):
+    """What would be lost if the app broke at AT: the hours since TAKEN_AT, rounded up; 0 for less than an hour."""
     if not isinstance(taken_at, str):
         raise ValueError(f"not a time: {taken_at!r}")
     taken = datetime.datetime.strptime(taken_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-    seconds = (now - taken).total_seconds()
-    if seconds < 3600:
+    seconds = (at - taken).total_seconds()
+    return 0 if seconds < 3600 else math.ceil(seconds / 3600)
+
+
+def loss_text(taken_at, now):
+    """What would be lost if the app broke NOW: since TAKEN_AT, rounded up to whole hours."""
+    hours = loss_hours(taken_at, now)
+    if not hours:
         return "If the app broke now, you'd lose less than an hour."
-    hours = math.ceil(seconds / 3600)
     return f"If the app broke now, you'd lose at most {hours} hour{'s' if hours != 1 else ''}."

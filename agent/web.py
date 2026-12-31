@@ -25,7 +25,10 @@ TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
 
 
 def _time(value):
-    return value if isinstance(value, str) and TIME.match(value) else None
+    try:
+        return value if isinstance(value, str) and TIME.match(value) and settings.unstamp(value.replace(":", "")) else None
+    except ValueError:                         # the right shape, but no such day or hour
+        return None
 
 
 def _number(value):
@@ -69,16 +72,25 @@ def _view(run, now):
             "planted": bool(run.get("planted")),                  # a badge, never the record's own words
             "recover_seconds": _number(run.get("recover_seconds")),
             "last_proven_at": proven_at,
-            "loss_text": verdict.loss_text(proven_at, now) if proven_at else "No backup has been proven yet.",
+            "loss_text": verdict.loss_text(proven_at, now) if proven_at else
+            "No backup has been proven yet." if run.get("last_proven") is None else verdict.WORDS["last_proven_unreadable"],
             "checks": [{"label": LABELS[c["id"]], "status": c.get("status") if c.get("status") in STATUSES else "error"}
                        for c in checks],
             "stages": [s for s in stages if s["seconds"] is not None],
             "notes_expected": count(expected.get("notes")), "notes_restored": count(restored.get("notes")),
-            "photos_expected": count(expected.get("photos")), "photos_opened": None}
+            "photos_expected": count(expected.get("photos")), "photos_opened": None,
+            "report_saved": run.get("report_saved") if isinstance(run.get("report_saved"), bool) else None}
 
 
 def state():
-    return public_view(ledger.latest(HEADLINE_KINDS), settings.now())
+    now = settings.now()
+    view = public_view(ledger.latest(HEADLINE_KINDS), now)
+    try:
+        schedule = {"nights": ledger.nights(), "overdue": ledger.overdue(now),
+                    "next_run_at": ledger.iso(verdict.next_run(now, ledger.done_tonight(now)))}
+    except (ValueError, KeyError, TypeError, AttributeError):     # config.json can't be read: say nothing about it
+        schedule = {"nights": [], "overdue": None, "next_run_at": None}
+    return {**view, **schedule}
 
 
 def handler(mode):
@@ -97,6 +109,8 @@ def handler(mode):
                 shown = state()                                       # the page also works without JavaScript
                 page = page.replace("{{headline}}", html.escape(shown["headline"]))
                 page = page.replace("{{planted_hidden}}", "" if shown.get("planted") else " hidden")
+                page = page.replace("{{overdue_hidden}}", "" if shown.get("overdue") else " hidden")
+                page = page.replace("{{report_hidden}}", "" if shown.get("report_saved") is False else " hidden")
                 self._send(200, page, {"Content-Type": "text/html; charset=utf-8"})
             else:
                 self._send(404, "Not found.\n")

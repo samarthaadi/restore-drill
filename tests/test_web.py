@@ -103,6 +103,11 @@ class View(unittest.TestCase):
             json.dumps(view, allow_nan=False)                     # always valid JSON
             self.assertNotIn("<script>", json.dumps(view))
 
+    def test_impossible_times(self):
+        view = web.public_view(record(finished_at="2027-13-45T99:00:00Z", started_at="2027-02-30T05:00:00Z",
+                                      last_proven={"taken_at": "2027-01-01T25:00:00Z"}), NOW)
+        self.assertEqual((view["finished_at"], view["started_at"], view["last_proven_at"]), (None, None, None))
+
     def test_not_recoverable(self):
         run = record(verdict="broken", reason="checksum_differs", attempts=[], recover_seconds=None)
         view = web.public_view(run, NOW)
@@ -113,6 +118,13 @@ class View(unittest.TestCase):
         view = web.public_view(record(verdict="not_tested", reason="wipe_not_proven", last_proven=None), NOW)
         self.assertIsNone(view["last_proven_at"])
         self.assertEqual(view["loss_text"], "No backup has been proven yet.")
+
+    def test_last_proven_unreadable_is_not_none(self):
+        for odd in ({"unreadable": True}, "x", [], {"taken_at": "yesterday"}):
+            with self.subTest(odd):
+                view = web.public_view(record(verdict="not_tested", reason="last_proven_unreadable", last_proven=odd), NOW)
+                self.assertIsNone(view["last_proven_at"])
+                self.assertEqual(view["loss_text"], "The record of the last good backup could not be read.")
 
     def test_odd_check_statuses(self):
         run = record()
@@ -155,7 +167,59 @@ class Page(unittest.TestCase):
         ledger.save(record())
         ledger.save(record(run_id="2027-01-01T060000Z", kind="wipe_check", verdict=None, reason="ok"))
         ledger.save(record(run_id="2027-01-01T070000Z", kind="rehearsal", verdict="broken", reason="restore_failed"))
+        ledger.save(record(run_id="2027-01-01T080000Z", kind="gate", verdict="broken", reason="restore_failed"))
         self.assertEqual(json.loads(self.get("/api/state")[1])["verdict"], "recoverable")
+
+    def test_each_kind_that_may_be_the_headline(self):
+        for n, kind in enumerate(("nightly", "second_chance", "manual")):
+            ledger.save(record(run_id=f"2027-01-01T0{n + 6}0000Z", kind=kind, verdict="broken", reason="restore_failed"))
+            self.assertEqual(json.loads(self.get("/api/state")[1])["kind"], kind)
+
+    def test_the_schedule(self):
+        settings.write_json(settings.config_path(), {"timezone": "UTC", "backup_at": "02:00", "drill_at": "05:00"})
+        ledger.save(record(kind="nightly", started_at="2027-01-01T05:00:02Z", verdict="not_tested",
+                           reason="box_unavailable"))
+        state = json.loads(self.get("/api/state")[1])          # NOW is 05:00:49: tonight has no verdict yet
+        self.assertLessEqual(set(state), FIELDS)
+        self.assertEqual(state["nights"], [{"time": "2027-01-01T05:00:02Z", "verdict": "not_tested", "kind": "nightly"}])
+        self.assertEqual((state["next_run_at"], state["overdue"]), ("2027-01-01T06:07:00Z", False))
+        page = self.get("/")[1].decode().split("<script>")[0]
+        self.assertRegex(page, r'<p class="warn" id="overdue" hidden>')
+        with mock.patch.object(settings, "now", return_value=NOW + dt.timedelta(hours=26)):
+            state = json.loads(helpers.get(self.url + "/api/state")[1])
+            page = helpers.get(self.url + "/")[1].decode().split("<script>")[0]
+        self.assertEqual((state["next_run_at"], state["overdue"]), ("2027-01-03T05:00:00Z", True))   # 07:00 the next day
+        self.assertRegex(page, r'<p class="warn" id="overdue">The drill is overdue: no scheduled drill has run '
+                               r'for more than a day.</p>')
+
+    def test_with_nothing_yet(self):
+        state = json.loads(self.get("/api/state")[1])
+        self.assertEqual((state["headline"], state["nights"], state["overdue"], state["next_run_at"]),
+                         ("Nothing has been tested yet.", [], False, "2027-01-01T06:07:00Z"))   # the 06:07 run will go
+
+    def test_an_odd_config_does_not_take_the_page_down(self):
+        ledger.save(record(kind="nightly"))
+        for config in ({"timezone": "Mars/Olympus"}, {"drill_at": "five"}, {"backup_at": "2"}, {"timezone": 5}):
+            with self.subTest(config):
+                settings.write_json(settings.config_path(), config)
+                status, body = self.get("/api/state")
+                self.assertEqual(status, 200)
+                state = json.loads(body)
+                self.assertEqual(state["verdict"], "recoverable")
+                self.assertLessEqual(set(state), FIELDS)
+                self.assertEqual(self.get("/")[0], 200)
+
+    def test_report_not_saved_yet(self):
+        ledger.save(record(report_saved=False))
+        self.assertIs(json.loads(self.get("/api/state")[1])["report_saved"], False)
+        page = self.get("/")[1].decode().split("<script>")[0]
+        self.assertRegex(page, r'<p class="small" id="report">Report not saved yet.</p>')
+        ledger.save(record(report_saved=True))
+        self.assertIs(json.loads(self.get("/api/state")[1])["report_saved"], True)
+        self.assertRegex(self.get("/")[1].decode().split("<script>")[0], r'<p class="small" id="report" hidden>')
+        for odd in (None, "no", 0):                              # an old record, or an odd one: nothing is claimed
+            ledger.save(record(report_saved=odd))
+            self.assertIsNone(json.loads(self.get("/api/state")[1])["report_saved"])
 
     def test_only_a_wipe_check(self):
         ledger.save(record(kind="wipe_check", verdict=None, reason="ok"))
@@ -249,3 +313,311 @@ class Command(unittest.TestCase):
 
     def test_only_public_for_now(self):
         self.assertNotEqual(self.run_web("owner", str(helpers.free_port())).wait(5), 0)
+
+
+ORG = "acme-test-org"          # a made-up organization: the real one is only in ops/local.env
+FLY = r'''
+import json, os, sys
+here = os.environ["FAKE_FLY"]
+args = sys.argv[1:]
+if "--stdin" in args:
+    sys.stdin.buffer.read()                      # what send() packs
+with open(os.path.join(here, "log"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+def told(name, default):
+    try:
+        with open(os.path.join(here, name)) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return default
+said = " ".join(args)
+if "common.settings get timezone" in said:
+    if told("zone_fails", ""):
+        sys.exit(1)
+    print(told("zone", "UTC"))
+elif "common.settings get clean_checkpoint" in said:
+    print("v4")
+elif "flock" in args:
+    if told("change_on_lock", ""):
+        with open(told("change_on_lock", ""), "a") as f:
+            f.write("# changed while waiting\n")
+    sys.exit(int(told("lock", "0")))
+elif args[:2] == ["sprites", "url"]:
+    print(told("url", ""))
+elif args[:3] == ["sprites", "automations", "get"]:
+    sys.exit(int(told("schedules", "1")))
+elif args[:3] == ["sprites", "checkpoint", "create"]:
+    print('{"checkpoint": "v5"}')
+'''
+
+
+class Ops(unittest.TestCase):
+    """ops/deploy.sh and ops/create.sh in a copy of ops/, with a stand-in fly and stand-in tests."""
+
+    def setUp(self):
+        self.root = helpers.workdir(self)
+        self.fly = os.path.join(self.root, "fly-calls")
+        bin_ = os.path.join(self.root, "home", ".fly", "bin")       # lib.sh puts this first in PATH
+        for folder in (self.fly, bin_, os.path.join(self.root, "ops"), os.path.join(self.root, "tests")):
+            os.makedirs(folder)
+        for name in ("lib.sh", "deploy.sh", "create.sh"):
+            with open(os.path.join(helpers.ROOT, "ops", name)) as f, open(os.path.join(self.root, "ops", name), "w") as g:
+                g.write(f.read())
+        for folder in ("common", "agent", "web", "app", "bench"):
+            os.makedirs(os.path.join(self.root, folder))
+            with open(os.path.join(self.root, folder, "x.py"), "w") as f:
+                f.write("")
+        self.env_file(MODEL_USD_IN="3", MODEL_USD_OUT="15")
+        with open(os.path.join(self.root, "fly.py"), "w") as f:
+            f.write(FLY)
+        helpers.fake(bin_, "fly", f'exec {sys.executable} {self.root}/fly.py "$@"')
+        helpers.fake(os.path.join(self.root, "tests"), "run.sh",
+                     f'echo \'["tests"]\' >> {self.fly}/log; '
+                     f'[ -f {self.fly}/change_in_tests ] && echo "# changed" >> "$(cat {self.fly}/change_in_tests)"; '
+                     f'exit "$(cat {self.fly}/tests 2>/dev/null || echo 0)"')
+        self.page(b"<html>Recoverable.</html>")
+
+    def env_file(self, **values):
+        values = {"ORG": ORG, "TZ_NAME": "UTC", "MODEL": "test-model-x", **values}
+        with open(os.path.join(self.root, "ops", "local.env"), "w") as f:
+            f.write("".join(f"{k}={v}\n" for k, v in values.items()))
+
+    def tell(self, name, value):
+        with open(os.path.join(self.fly, name), "w") as f:
+            f.write(value)
+
+    def page(self, body, status=200):
+        self.tell("url", "Your sprite: " + helpers.Fixed(self, status, body).url + "\n")
+
+    def ops(self, script, *args, now=None):
+        path = [p for p in os.environ["PATH"].split(":") if ".fly" not in p]          # never the real fly
+        env = {"HOME": os.path.join(self.root, "home"), "PATH": ":".join(path), "FAKE_FLY": self.fly}
+        if now:
+            env["DEPLOY_NOW"] = now
+        done = subprocess.run(["/bin/bash", os.path.join(self.root, "ops", script), *args], env=env,
+                              capture_output=True, text=True, timeout=60)
+        self.output = done.stdout + done.stderr
+        self.assertNotIn(ORG, self.output.lower())                  # never printed
+        return done.returncode
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.fly, "log")) as f:
+                return [json.loads(line) for line in f]
+        except FileNotFoundError:
+            return []
+
+    def sent(self):
+        return [c[c.index("-s") + 1] for c in self.calls() if c[:2] == ["sprites", "exec"] and "--stdin" in c]
+
+    def deploy(self, what="app", now="2027-01-01T12:00:00Z"):
+        return self.ops("deploy.sh", what, now=now)
+
+
+class Deploy(Ops):
+    def test_all(self):
+        self.assertEqual(self.deploy("all"), 0, self.output)
+        calls = self.calls()
+        self.assertEqual(calls[0], ["tests"])                       # the tests come first
+        self.assertEqual(self.sent(), ["drill-agent", "demo-app", "drill-bench"])
+        said = [" ".join(c) for c in calls]
+        lock = next(i for i, c in enumerate(calls) if "flock" in c)
+        first_send = next(i for i, c in enumerate(calls) if "--stdin" in c)
+        self.assertLess(lock, first_send)
+        for words in ("common.settings set model test-model-x", "common.settings set usd_in 3",
+                      "common.settings set usd_out 15", "services restart -o acme-test-org drill-agent http",
+                      "services restart -o acme-test-org demo-app http", "checkpoint create"):
+            self.assertTrue(any(words in s for s in said), words)
+        self.assertFalse(any("install.sh" in s for s in said))     # the bench has no internet
+        self.assertEqual(calls[-1][:2], ["sprites", "url"])         # it ends with the check
+        self.assertIn("check", self.output)
+
+    def test_each_part(self):
+        for what, sprites in (("agent", ["drill-agent"]), ("app", ["demo-app"]), ("bench", ["drill-bench"]),
+                              ("check", [])):
+            with self.subTest(what):
+                if os.path.exists(os.path.join(self.fly, "log")):
+                    os.remove(os.path.join(self.fly, "log"))
+                self.assertEqual(self.deploy(what), 0, self.output)
+                self.assertEqual(self.sent(), sprites)
+                self.assertEqual(self.calls()[0] == ["tests"], what != "check")
+
+    def test_prices_left_empty(self):
+        self.env_file(MODEL_USD_IN="", MODEL_USD_OUT="")
+        self.assertEqual(self.deploy("agent"), 0, self.output)
+        said = [" ".join(c) for c in self.calls()]
+        self.assertFalse(any("set usd_in" in s or "set usd_out" in s for s in said), said)   # a real price stays
+
+    def test_never_changes_the_zone(self):
+        self.assertEqual(self.deploy("all"), 0, self.output)
+        self.assertFalse(any("set timezone" in " ".join(c) for c in self.calls()))     # the schedules keep theirs
+
+    def test_files_changed_since_the_tests(self):
+        for where, name in (("change_in_tests", "common/x.py"), ("change_on_lock", "ops/lib.sh"),
+                            ("change_in_tests", "web/x.py")):
+            with self.subTest(where=where, name=name):
+                for told in ("change_in_tests", "change_on_lock", "log"):
+                    if os.path.exists(os.path.join(self.fly, told)):
+                        os.remove(os.path.join(self.fly, told))
+                self.tell(where, os.path.join(self.root, name))
+                self.assertEqual(self.deploy("all"), 1)
+                self.assertEqual(self.sent(), [])
+                self.assertIn("changed", self.output)
+
+    def test_bytecode_from_the_tests_is_not_a_change(self):
+        os.makedirs(os.path.join(self.root, "common", "__pycache__"))
+        self.tell("change_in_tests", os.path.join(self.root, "common", "__pycache__", "x.pyc"))
+        self.assertEqual(self.deploy("app"), 0, self.output)
+
+    def test_unknown_part(self):
+        for args in ([], ["everything"]):
+            self.assertEqual(self.ops("deploy.sh", *args), 1)
+        self.assertEqual(self.calls(), [])
+
+    def test_no_real_organization(self):
+        for org in ("", "personal"):
+            self.env_file(ORG=org)
+            self.assertNotEqual(self.deploy("check"), 0)
+            self.assertEqual(self.calls(), [])
+
+    def test_a_failing_test_stops_it(self):
+        self.tell("tests", "1")
+        self.assertEqual(self.deploy("all"), 1)
+        self.assertEqual(self.calls(), [["tests"]])                 # nothing else at all
+        self.assertIn("STOP", self.output)
+
+    def test_a_running_drill_stops_it(self):
+        self.tell("lock", "1")
+        self.assertEqual(self.deploy("all"), 1)
+        self.assertEqual(self.sent(), [])
+        said = [" ".join(c) for c in self.calls()]
+        self.assertFalse(any("restart" in s or "settings set" in s or "checkpoint" in s for s in said), said)
+        self.assertIn("drill", self.output)
+
+    def test_the_lock_is_on_the_agent(self):
+        self.deploy("bench")
+        [lock] = [c for c in self.calls() if "flock" in c]
+        self.assertEqual(lock[lock.index("-s") + 1], "drill-agent")
+        self.assertIn("/home/sprite/rd-data/drill.lock", lock)
+
+    def windows(self, zone, cases):
+        self.tell("zone", zone)
+        for now, allowed in cases:
+            with self.subTest(zone=zone, now=now):
+                if os.path.exists(os.path.join(self.fly, "log")):
+                    os.remove(os.path.join(self.fly, "log"))
+                code = self.deploy("app", now=now)
+                self.assertEqual((code, self.sent()), (0, ["demo-app"]) if allowed else (1, []), self.output)
+                if not allowed:
+                    self.assertIn("STOP", self.output)
+                    self.assertFalse(any("flock" in c for c in self.calls()))     # not even the lock
+
+    def test_windows(self):
+        self.windows("UTC", [("2027-01-01T01:44:59Z", True), ("2027-01-01T01:45:00Z", False),
+                             ("2027-01-01T02:30:59Z", False), ("2027-01-01T02:31:00Z", True),
+                             ("2027-01-01T04:44:00Z", True), ("2027-01-01T04:45:00Z", False),
+                             ("2027-01-01T05:30:00Z", False), ("2027-01-01T06:45:00Z", False),
+                             ("2027-01-01T06:46:00Z", True)])
+
+    def test_windows_in_other_zones(self):
+        self.windows("Pacific/Auckland", [("2027-01-01T12:44:00Z", True), ("2027-01-01T12:45:00Z", False),
+                                          ("2027-01-01T04:45:00Z", True)])          # 17:45 there
+        self.windows("Etc/GMT-2", [("2027-01-01T23:44:00Z", True), ("2027-01-01T23:46:00Z", False),    # across midnight
+                                   ("2027-01-02T00:30:00Z", False), ("2027-01-02T00:31:00Z", True)])
+        self.windows("Europe/London", [("2027-07-01T03:44:00Z", True), ("2027-07-01T03:45:00Z", False),  # summer time
+                                       ("2027-07-01T05:45:00Z", False), ("2027-07-01T05:46:00Z", True),
+                                       ("2027-01-01T04:44:00Z", True), ("2027-01-01T04:45:00Z", False)])
+
+    def test_a_zone_that_cannot_be_read(self):
+        for zone in ("Mars/Olympus", "../../etc/passwd"):
+            self.tell("zone", zone)
+            self.assertEqual(self.deploy("app"), 1)
+            self.assertEqual(self.sent(), [])
+        self.tell("zone", "")                                        # not set: UTC, as the drill takes it
+        self.assertEqual(self.deploy("app", now="2027-01-01T05:00:00Z"), 1)
+        self.assertEqual(self.deploy("app", now="2027-01-01T12:00:00Z"), 0, self.output)
+
+
+class Check(Ops):
+    def test_clean(self):
+        url = f"http://127.0.0.1:{helpers.serve(self, web.handler('public')).server_port}"   # the real page
+        helpers.use(self, {"RD_BASE": helpers.workdir(self)})
+        ledger.save(leaky())
+        self.tell("url", url)
+        self.assertEqual(self.ops("deploy.sh", "check"), 0, self.output)
+
+    def test_each_thing_that_must_not_be_there(self):
+        for word in (ORG, ORG.upper(), "conn_box", "http://sprite.internal/x", "owner@example.com",
+                     "Mail: a.b+c@mail.example.org", "heliotrope-ledger", "HELIOTROPE-LEDGER"):
+            with self.subTest(word):
+                self.page(f"<html>Recoverable. {word}</html>".encode())
+                self.assertEqual(self.ops("deploy.sh", "check"), 1)
+                self.assertIn("FAILED", self.output)
+
+    def test_no_answer(self):
+        for status in (404, 500, 302):
+            with self.subTest(status):
+                self.page(b"<html>Recoverable.</html>", status)
+                self.assertEqual(self.ops("deploy.sh", "check"), 1)
+        self.tell("url", "no address here")
+        self.assertEqual(self.ops("deploy.sh", "check"), 1)
+        self.tell("url", f"http://127.0.0.1:{helpers.free_port()}")      # nothing listens there
+        self.assertEqual(self.ops("deploy.sh", "check"), 1)
+
+
+class Schedules(Ops):
+    def test_the_zone_must_match_config(self):
+        for zone in ("Europe/London", "utc"):
+            with self.subTest(zone):
+                self.tell("zone", zone)                              # config.json on drill-agent says another zone
+                self.assertNotEqual(self.ops("create.sh", "schedules"), 0)
+                self.assertEqual([c for c in self.calls() if "create" in c], [])
+                self.assertIn("common.settings set timezone", self.output)       # how to put it in step
+
+    def test_the_zone_cannot_be_read(self):
+        self.tell("zone_fails", "1")
+        self.assertNotEqual(self.ops("create.sh", "schedules"), 0)
+        self.assertEqual([c for c in self.calls() if "create" in c], [])
+
+    def test_an_unset_zone_is_utc(self):
+        self.tell("zone", "")
+        self.assertEqual(self.ops("create.sh", "schedules"), 0, self.output)
+        self.assertEqual(len([c for c in self.calls() if "create" in c]), 3)
+        self.env_file(TZ_NAME="Europe/London")
+        self.assertNotEqual(self.ops("create.sh", "schedules"), 0)
+
+    def test_the_zone_in_step(self):
+        self.env_file(TZ_NAME="Europe/London")
+        self.tell("zone", "Europe/London")
+        self.assertEqual(self.ops("create.sh", "schedules"), 0, self.output)
+        made = [c for c in self.calls() if "create" in c]
+        self.assertEqual([c[c.index("--timezone") + 1] for c in made], ["Europe/London"] * 3)
+
+    def command(self, sprite, name, cron, timeout, run):
+        return ["sprites", "automations", "create", "-o", ORG, sprite, name, "--cron", cron, "--timezone", "UTC",
+                "--exec", "--after", "sleep_if_woken", "--timeout", timeout, "--paused", "--", "/bin/sh", "-c", run]
+
+    def test_the_three_paused_schedules(self):
+        self.assertEqual(self.ops("create.sh", "schedules"), 0, self.output)
+        made = [c for c in self.calls() if c[:3] == ["sprites", "automations", "create"]]
+        self.assertEqual(made, [
+            self.command("demo-app", "backup", "0 2 * * *", "30m",
+                         "cd /home/sprite/rd && exec python3 -m app.backup >> /home/sprite/backup.log 2>&1"),
+            self.command("drill-agent", "nightly", "0 5 * * *", "55m",
+                         "cd /home/sprite/rd && exec python3 -m agent.night --kind nightly "
+                         ">> /home/sprite/rd-data/night.log 2>&1"),
+            self.command("drill-agent", "second-chance", "7 6 * * *", "55m",
+                         "cd /home/sprite/rd && exec python3 -m agent.night --kind second_chance "
+                         ">> /home/sprite/rd-data/night.log 2>&1")])
+        self.assertFalse(any(c[:2] in (["sprites", "create"], ["sprites", "spend-limit"], ["sprites", "grants"])
+                             for c in self.calls()))               # only the schedules
+
+    def test_safe_to_run_again(self):
+        self.tell("schedules", "0")                                 # they exist
+        self.assertEqual(self.ops("create.sh", "schedules"), 0, self.output)
+        self.assertEqual([c for c in self.calls() if "create" in c], [])
+
+    def test_needs_the_zone(self):
+        self.env_file(TZ_NAME="")
+        self.assertNotEqual(self.ops("create.sh", "schedules"), 0)
+        self.assertEqual([c for c in self.calls() if "create" in c], [])

@@ -267,6 +267,46 @@ class Scrub(unittest.TestCase):
                      'ERROR:  duplicate key value violates unique constraint "memo_pkey"'):
             self.assertEqual(pg.scrub(line), line)
 
+    def test_a_value_over_several_lines(self):
+        text = ('pg_restore: error: COPY failed for table "memo": ERROR:  invalid input syntax for type integer: '
+                '"secret first\nsecret second\nsecret third"\n'
+                "pg_restore: error: could not read from input file: end of file")
+        clean = pg.scrub(text)
+        self.assertNotIn("secret", clean)
+        self.assertIn('COPY failed for table "memo"', clean)
+        self.assertIn("could not read from input file: end of file", clean)
+
+    def test_unindented_lines_that_go_on_from_detail_or_context(self):
+        for head in ("DETAIL:  Key (content)=(secret one", "CONTEXT:  COPY memo, line 3, column content: \"secret one",
+                     "psql:<stdin>:1: DETAIL:  Failing row contains (2, secret one"):
+            with self.subTest(head):
+                text = (f'ERROR:  duplicate key value violates unique constraint "memo_pkey"\n{head}\n'
+                        "secret two) already exists.\nsecret three\n"
+                        "pg_restore: warning: errors ignored on restore: 1\n"
+                        "psql:<stdin>:2: ERROR:  relation \"memo\" does not exist")
+                clean = pg.scrub(text)
+                self.assertNotIn("secret", clean)
+                self.assertIn('violates unique constraint "memo_pkey"', clean)
+                self.assertIn("errors ignored on restore: 1", clean)
+                self.assertIn('relation "memo" does not exist', clean)
+
+    def test_hostile_values_over_several_lines(self):
+        for value in ('"ab"cd\nsecret line"', '"secret"\nsecret line"', '"a" "b"\nsecret"', '"secret\n\nsecret"',
+                      '"x""\nsecret""\nsecret"', '"\nsecret"', '"a"b"c"\nsecret "d"', '"secret" tail\nsecret"',
+                      '"secret\nsecret" is out of range for type integer'):
+            with self.subTest(value):
+                text = f'psql:x:1: ERROR:  invalid input syntax for type uuid: {value}\nERROR:  next'
+                clean = pg.scrub(text)
+                self.assertNotIn("secret", clean)
+                self.assertNotIn("cd", clean)
+                self.assertIn("invalid input syntax for type uuid", clean)
+                self.assertIn("ERROR:  next", clean)
+
+    def test_out_of_range_keeps_only_fixed_words(self):
+        self.assertEqual(pg.scrub('ERROR:  value "99999999999" is out of range for type integer'),
+                         'ERROR:  value (value removed) is out of range for type integer')
+        self.assertNotIn("secret", pg.scrub('ERROR:  value "1" is out of range for type secret'))
+
     def test_nothing_to_remove(self):
         self.assertEqual(pg.scrub('ERROR:  relation "memo" does not exist'), 'ERROR:  relation "memo" does not exist')
         self.assertEqual(pg.scrub(""), "")

@@ -222,6 +222,13 @@ class Prove(Bench):
         self.assertFalse(os.path.exists(os.path.join(settings.BASE, "runs")))
         self.assertEqual(helpers.calls(self.dir), [])
 
+    def test_not_while_a_drill_runs(self):
+        with ledger.lock():
+            self.assertEqual(self.prove(), 1)
+        self.assertIn("another drill is running", "\n".join(self.lines))
+        self.assertFalse(os.path.exists(os.path.join(settings.BASE, "runs")))
+        self.assertEqual((self.bench.restores, [c for c in helpers.calls(self.dir) if c[0] == "sprite"]), (0, []))
+
     def test_crash_is_recorded(self):
         self.assertEqual(self.prove(), 0)
         with mock.patch.object(bench_client, "wake", side_effect=RuntimeError("boom")):

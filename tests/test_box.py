@@ -1,8 +1,10 @@
 import hashlib
 import io
+import re
 import time
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 from common import box, settings
 from tests import helpers
@@ -82,7 +84,7 @@ class Items(Box):
         # total_count can be stale: an empty page ends the list instead of asking for ever
         folder = self.box.add_folder("x", "0")
         self.box.add_file("a", folder, b"")
-        self.box.script = [{"match": "/items", "body": b'{"total_count": 5000, "entries": [{"id": "1", "name": "a"}]}'},
+        self.box.script = [{"match": "/items", "body": b'{"total_count": 5000, "entries": [{"type": "file", "id": "1", "name": "a"}]}'},
                            {"match": "/items", "body": b'{"total_count": 5000, "entries": []}'}]
         self.assertEqual([e["name"] for e in box.items(folder)], ["a"])
 
@@ -264,6 +266,32 @@ class Backups(Box):
         self.box.add_folder("manifest.json", folder)
         self.assertFalse(box.backups()[0].finished)
 
+    def test_odd_entries_are_box_errors(self):
+        self.backup("2027-01-01T020003Z")
+        folder, file = '{"type": "folder", "id": "77", "name": "2027-01-02T020003Z"}', \
+            '{"type": "file", "id": "78", "name": "memos.dump", "size": 1, "sha1": "x"}'
+        for entry in (folder.replace('"id": "77", ', ""), folder.replace(', "name": "2027-01-02T020003Z"', ""),
+                      folder.replace('"type": "folder", ', ""), folder.replace('"77"', "77"),
+                      file.replace(', "name": "memos.dump"', ""), file.replace('"id": "78", ', ""),
+                      file.replace('"memos.dump"', "null")):
+            for where in ("folders/0/items", "/items"):      # the root's list, or the first list it matches
+                with self.subTest(entry=entry, where=where):
+                    body = '{"total_count": 1, "entries": [' + entry + ']}'
+                    self.box.script = [{"match": where, "body": body.encode()}]
+                    with self.assertRaises(box.BoxError):
+                        box.backups()
+
+    def test_odd_total_count(self):
+        folder = self.box.add_folder("x", "0")
+        for count in ('"5"', "null", "[]"):
+            with self.subTest(count):
+                self.box.script = [{"match": "/items", "body": b'{"total_count": ' + count.encode() + b', "entries": []}'}]
+                self.assertEqual(box.items(folder), [])         # an empty page ends it, whatever the count says
+                self.box.script = [{"match": "/items", "body": b'{"total_count": ' + count.encode() +
+                                    b', "entries": [{"type": "file", "id": "1", "name": "a"}]}'}]
+                with self.assertRaises(box.BoxError):
+                    box.items(folder)
+
     def test_root_name_in_any_case(self):
         self.box.add_folder("Restore-Drill", "0")
         self.backup("2027-01-01T020003Z")
@@ -292,6 +320,89 @@ class Probe(Box):
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(box.main(["probe"]), 1)
         self.assertIn("FAILED", out.getvalue())
+
+
+class ProbeOverwrite(Box):
+    """probe --overwrite: tries to replace, then to rename, its own new file in probe/, and says what Box did."""
+
+    def setUp(self):
+        super().setUp()
+        backups = self.box.add_folder("backups", self.box.add_folder("restore-drill", "0"))
+        self.backup = self.box.add_file("memos.dump", self.box.add_folder("2027-01-01T020003Z", backups), b"a backup")
+
+    def probe(self):
+        with redirect_stdout(io.StringIO()) as out:
+            code = box.main(["probe", "--overwrite"])
+        self.lines = out.getvalue().splitlines()
+        [self.id] = [i for i, f in self.box.files.items() if i != self.backup]
+        return code
+
+    def asked(self):
+        return [(m, p) for m, p, _, _ in self.box.requests if not p.startswith("/v1/") and "/items" not in p]
+
+    def untouched(self):
+        self.assertEqual((self.box.files[self.backup]["name"], self.box.files[self.backup]["data"]),
+                         ("memos.dump", b"a backup"))
+        changes = [re.fullmatch(r"/box/(?:upload/files/(\w+)/content|2\.0/files/(\w+))", p) for m, p in self.asked()
+                   if m in ("POST", "PUT")]
+        self.assertEqual({found[1] or found[2] for found in changes if found}, {self.id})      # only its own file
+
+    def test_allowed(self):
+        self.assertEqual(self.probe(), 0, self.lines)
+        [stored] = [f for i, f in self.box.files.items() if i == self.id]
+        self.assertEqual(len(stored["data"]), 1024)               # a small replacement
+        self.assertTrue(stored["name"].startswith("probe-") and stored["name"].endswith("-renamed.bin"), stored["name"])
+        self.assertIn(("POST", f"/box/upload/files/{self.id}/content"), self.asked())     # the real replace address
+        self.assertIn(("PUT", f"/box/2.0/files/{self.id}"), self.asked())
+        self.assertNotIn(("POST", f"/box/2.0/files/{self.id}/content"), self.asked())
+        self.assertRegex("\n".join(self.lines), r"replace   allowed\ncontent   replaced: the new bytes came back\n"
+                                                r"rename    allowed: now probe/probe-.*-renamed\.bin")
+        self.untouched()
+
+    def test_refused(self):
+        self.box.refuse = {"replace", "rename"}
+        clock = helpers.FakeTime()
+        with mock.patch.object(box, "time", clock):
+            self.assertEqual(self.probe(), 0, self.lines)
+        self.assertEqual(clock.slept, [])                     # at once: a large body would get 502, and waits
+        before = [f for i, f in self.box.files.items() if i == self.id][0]
+        self.assertEqual(len(before["data"]), 1024 * 1024)
+        self.assertRegex("\n".join(self.lines), r"replace   refused: Box answered 403 to POST /upload/files/\d+/content\n"
+                                                r"content   unchanged: the first bytes came back\n"
+                                                r"rename    refused: Box answered 403 to PUT /2.0/files/\d+")
+        self.untouched()
+
+    def test_each_on_its_own(self):
+        for refuse, replace, rename in (({"replace"}, "refused", "allowed"), ({"rename"}, "allowed", "refused")):
+            with self.subTest(refuse):
+                self.box.files = {self.backup: self.box.files[self.backup]}
+                self.box.requests.clear()
+                self.box.refuse = refuse
+                self.assertEqual(self.probe(), 0)
+                said = {line.split()[0]: line.split()[1].rstrip(":") for line in self.lines}
+                self.assertEqual((said["replace"], said["rename"]), (replace, rename))
+                self.untouched()
+
+    def test_box_goes_quiet(self):
+        original = self.box.answer
+
+        def answer(h):                                        # every replace or rename gets no answer
+            if h.command == "PUT" or "/upload/files/" in h.path and not h.path.endswith("/upload/files/content"):
+                h.rfile.read(int(h.headers.get("Content-Length") or 0))
+                h.close_connection = True
+                return
+            original(h)
+        self.box.answer = answer
+        with mock.patch.object(box, "time", helpers.FakeTime()):
+            self.assertEqual(self.probe(), 1)
+        self.assertIn("replace   no answer", "\n".join(self.lines))
+        self.assertIn("rename    no answer", "\n".join(self.lines))
+
+    def test_plain_probe_tries_neither(self):
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(box.main(["probe"]), 0)
+        self.assertEqual([m for m, p, _, _ in self.box.requests if m == "PUT" or "/upload/files/" in p
+                          and not p.endswith("/upload/files/content")], [])
 
 
 class Upload(Box):
