@@ -1,0 +1,10 @@
+PLAN.md
+CLAUDE.md
+plan/
+.tools/
+ops/local.env
+__pycache__/
+*.dump
+*.tar.gz
+.DS_Store
+.claude/

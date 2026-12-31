@@ -1,0 +1,180 @@
+"""The bench's HTTP service: python3 -m bench.service. It only reports and marks; the agent does the wiping."""
+import glob
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from common import settings
+
+INSTANCE = secrets.token_hex(6)          # new every time the service starts, so a restart shows
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _code():
+    """Which code is running: a hash over the names and contents of the .py files in common/ and bench/."""
+    h = hashlib.sha256()
+    for path in sorted(glob.glob("common/*.py", root_dir=ROOT) + glob.glob("bench/*.py", root_dir=ROOT)):
+        with open(os.path.join(ROOT, path), "rb") as f:
+            h.update(path.encode() + b"\0" + f.read() + b"\0")
+    return h.hexdigest()[:7]
+
+
+CODE = _code()
+MEMOS_VERSION = None     # asked once in serve(): pgrep would count a "memos --version" call as a running Memos
+
+
+def _run(command, timeout=None):
+    """A finished command, or None if it couldn't run or took too long."""
+    try:
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                text=True, start_new_session=True)
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=timeout or settings.COMMAND_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)    # the whole group, so no child keeps the pipe open
+        proc.communicate()
+        return None
+    return subprocess.CompletedProcess(command, proc.returncode, out)
+
+
+def _ask(sql):
+    """Postgres's answer as text, or None if it can't be asked."""
+    done = _run([os.path.join(settings.PG_BIN, "psql"), "-X", "-w", "-At", "-U", "postgres", "-d", "postgres",
+                 "-c", sql])
+    return done.stdout.strip() if done and done.returncode == 0 else None
+
+
+def leftovers():
+    """What an earlier restore left behind: photo folders, databases and running Memos."""
+    try:
+        folders = sum(name.startswith("restored-") for name in os.listdir(settings.BENCH_HOME))
+    except OSError:
+        folders = None
+    databases = _ask("SELECT count(*) FROM pg_database WHERE datname <> 'postgres' AND NOT datistemplate")
+    found = _run([settings.PGREP, "-x", "memos"])
+    memos = None
+    if found and found.returncode in (0, 1):                 # pgrep: 1 means none found
+        memos = len(found.stdout.split())
+    if folders is None or memos is None or not (databases or "").isdigit():
+        return -1                              # unknown is never clean
+    return folders + int(databases) + memos
+
+
+def postgres():
+    done = _run([os.path.join(settings.PG_BIN, "pg_isready"), "-q"])
+    return bool(done) and done.returncode == 0
+
+
+# curl exit codes that clearly mean "no connection". 6: the name can't be looked up. 7: refused.
+# 35: the TLS handshake was cut, which is how Fly's deny rule ends a connection to a bare IP (seen live,
+# together with 6 for the name). 28, a timeout, is not here: a slow but open connection ends the same way.
+# Everything else, success and certificate errors (60) included, counts as open.
+NO_CONNECTION = {6, 7, 35}
+
+
+def _curl(url):
+    # curl and not Python, because a DNS lookup in Python can outlast a socket timeout.
+    seconds = settings.COMMAND_TIMEOUT_S
+    done = _run([settings.CURL, "-sS", "-o", os.devnull, "-m", str(seconds), url], timeout=seconds + 2)
+    return done.returncode if done else None
+
+
+def internet():
+    """blocked only if every target clearly failed to connect. Unknown is never blocked."""
+    with ThreadPoolExecutor(len(settings.INTERNET_TARGETS) or 1) as pool:
+        codes = list(pool.map(_curl, settings.INTERNET_TARGETS))
+    return "blocked" if codes and all(code in NO_CONNECTION for code in codes) else "open"
+
+
+def connections():
+    """How many connectors this Sprite may use. 0 if the list can't be reached, -1 if it can't be read."""
+    try:
+        with urllib.request.urlopen(settings.GATEWAY_URL, timeout=settings.COMMAND_TIMEOUT_S) as r:
+            body = r.read()
+    except (urllib.error.HTTPError, http.client.HTTPException):     # reached, but the answer is no good
+        return -1
+    except OSError:
+        return 0
+    try:
+        found = json.loads(body)["connections"]
+    except (ValueError, KeyError, TypeError):
+        return -1
+    return len(found) if isinstance(found, list) else -1
+
+
+def postgres_version():
+    """17.12, from the server's "17.12 (Ubuntu 17.12-1.pgdg26.04+1)"."""
+    answer = _ask("SHOW server_version")
+    return answer.split()[0] if answer else None
+
+
+def memos_version():
+    done = _run([settings.MEMOS, "--version"])
+    found = done and done.returncode == 0 and re.search(r"\d+\.\d+\.\d+", done.stdout)
+    return found.group() if found else None
+
+
+def health():
+    """Every question at once, so one slow answer can't make /health slow."""
+    with ThreadPoolExecutor(5) as pool:
+        left, up, version = pool.submit(leftovers), pool.submit(postgres), pool.submit(postgres_version)
+        offline, links = pool.submit(internet), pool.submit(connections)
+        return {"instance": INSTANCE, "dirty": os.path.exists(settings.MARKER), "leftovers": left.result(),
+                "postgres": up.result(), "postgres_version": version.result(), "memos_version": MEMOS_VERSION,
+                "internet": offline.result(), "connections": links.result(), "code": CODE}
+
+
+class Handler(BaseHTTPRequestHandler):
+    timeout = settings.REQUEST_TIMEOUT_S
+
+    def do_GET(self):
+        if self._public():
+            return
+        if self.path == "/health":
+            self._send(200, json.dumps(health()).encode(), "application/json")
+        else:
+            self._send(404)
+
+    def do_POST(self):
+        if self._public():
+            return
+        if self.path == "/dirty":
+            open(settings.MARKER, "w").close()
+            self._send(204)
+        else:
+            self._send(404)
+
+    def _public(self):
+        """Fly adds this header to requests from the internet. Only the agent may call the bench."""
+        if "x-sprite-public-internet" in self.headers:
+            self._send(403)
+            return True
+        return False
+
+    def _send(self, status, body=b"", kind="text/plain"):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def serve(port):
+    global MEMOS_VERSION
+    MEMOS_VERSION = memos_version()        # before anything is counted
+    ThreadingHTTPServer((settings.LISTEN_HOST, port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    sys.exit(serve(settings.BENCH_PORT))
