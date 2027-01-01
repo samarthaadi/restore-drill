@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
 # tests/run.sh [test names]: every test (or the ones named), against a throwaway Postgres 17 that is removed afterwards.
+# Without names, every module runs on its own, six at a time, each with its own Postgres.
 # Uses the Memos in .tools/. As root, Postgres runs as the user postgres, because initdb refuses root.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 stop() { echo "STOP: $*" >&2; exit 1; }
+
+if [ $# = 0 ]; then
+  out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+  modules=$(ls -S tests/test_*.py | xargs -n 1 basename -s .py)          # the longest first: they take the most time
+  # .ok is made only after a pass, so a module that was killed or never ran counts as failed
+  xargs -P 6 -I{} sh -c 'tests/run.sh tests.{} > "$0/{}" 2>&1 && touch "$0/{}.ok"' "$out" <<< "$modules" || true
+  failed=
+  for m in $modules; do
+    if [ -e "$out/$m.ok" ]; then echo "ok        $m: $(grep '^Ran ' "$out/$m")"
+    else failed="$failed $m"; echo "FAILED    $m"; cat "$out/$m" || true; fi
+  done
+  [ -z "$failed" ] || stop "failed:$failed"
+  exit 0
+fi
 
 bin=
 for d in "${RD_TEST_PG_BIN:-}" /usr/lib/postgresql/17/bin /opt/homebrew/opt/postgresql@17/bin /usr/local/opt/postgresql@17/bin; do
@@ -32,4 +47,4 @@ as_pg "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/postgres.log" -w -o "-k $tmp -c list
 
 export PGHOST=$tmp PGPORT=5432 RD_TEST_PG_BIN=$bin RD_TEST_MEMOS=$memos
 "$bin/psql" -X -q -U postgres -d postgres -c 'CREATE ROLE memos LOGIN'
-if [ $# -gt 0 ]; then "$py" -m unittest "$@"; else "$py" -m unittest discover -s tests; fi    # tests/run.sh tests.test_box
+"$py" -m unittest "$@"                  # tests/run.sh tests.test_box
