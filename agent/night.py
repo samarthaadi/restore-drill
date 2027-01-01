@@ -72,12 +72,19 @@ def drill(run, pretend=None):
         night["arrival"], backup = verdict.arrived(folders, settings.now() + later)
         if not backup:
             print(f"arrived   {night['arrival']}, also {settings.LATE_BACKUP_S:g} s later")
+    usable = proven and proven["backup_id"] in {f.backup_id for f in folders if f.finished}
+    if proven and not usable:
+        run["last_proven"] = {"unusable": True}          # gone from Box: never promised again
     passed = None
     if backup:
         run["backup_id"] = backup.backup_id
         run["later_unfinished"] = [f.backup_id for f in folders if not f.finished and f.backup_id > backup.backup_id]
         run["stage"] = "download"
-        decided, manifest, run["findings"] = _try(run, backup, night, proven, pretend)
+        try:
+            decided, manifest, run["findings"] = _try(run, backup, night, proven, pretend)
+        finally:                                          # after the try, and only its name: it decides nothing
+            if not pretend and "PLANTED.txt" in backup.files:
+                run["planted"] = "PLANTED.txt"
         passed = manifest if decided[0] == "recoverable" else None
         if proven and proven["backup_id"] == backup.backup_id and decided[1] in ON_THE_BENCH:
             night["last_proven_fails_too"] = True          # the same file passed before: the bench is the suspect
@@ -85,12 +92,11 @@ def drill(run, pretend=None):
     else:
         decided = verdict.decide(night)
     walked = []
-    if decided[0] in ("broken", "no_backup"):
+    # Looks wrong walks back only if Restore has no last proven backup to use.
+    if decided[0] in ("broken", "no_backup") or (decided[0] == "looks_wrong" and not usable):
         passed, walked = walk_back(run, folders, night, proven, pretend)
         decided = verdict.decide(night) if night["last_proven_fails_too"] else decided
     run["verdict"], run["reason"] = decided
-    if backup and not pretend and "PLANTED.txt" in backup.files:      # only after the verdict, and only its name
-        run["planted"] = "PLANTED.txt"
     if passed is None:
         return None, walked
     run["recover_seconds"] = _recover_seconds(run["attempts"][-1])
@@ -117,11 +123,10 @@ def walk_back(run, folders, tonight, proven, pretend=None):
     walk = run["walk_back"] = {"result": "none", "backup_id": None, "taken_at": None, "tried": 0}
     lines = []
     for backup in chosen:
-        newer = proven and proven["backup_id"] > backup.backup_id     # never compared with a newer one
         night = {**tonight, "box": "ok", "arrival": "finished", "download": None, "bench": None, "checks": [],
-                 "last_proven_fails_too": False, **({"last_proven": "none"} if newer else {})}
+                 "last_proven_fails_too": False}
         walk["tried"] += 1
-        (said, reason), manifest, _ = _try(run, backup, night, None if newer else proven, pretend)
+        (said, reason), manifest, _ = _try(run, backup, night, proven, pretend)
         if said == "recoverable":
             lines.append(f"walk back {backup.backup_id}    recoverable    {_recover_seconds(run['attempts'][-1]):g} s")
             walk.update(result="found", backup_id=backup.backup_id, taken_at=manifest["taken_at"])
@@ -138,20 +143,32 @@ def walk_back(run, folders, tonight, proven, pretend=None):
 
 
 def _try(run, backup, night, proven, pretend):
-    """Downloads BACKUP into a fresh work folder, then up to two tries on a freshly wiped bench. Fills NIGHT, and
-    gives (verdict.decide(NIGHT), the manifest, the findings)."""
+    """Downloads BACKUP into a fresh work folder, then up to two tries on a freshly wiped bench. It is compared only
+    with a last proven backup (PROVEN) that isn't newer than it. If BACKUP is the last proven one but incomplete or
+    changed, run["last_proven"] becomes unusable. Fills NIGHT, and gives (verdict.decide(NIGHT), the manifest, the
+    findings)."""
+    own = proven and proven["backup_id"] == backup.backup_id
+    compare = proven if proven and proven["backup_id"] <= backup.backup_id else None
+    night["last_proven"] = "found" if compare else "none"
     work = tempfile.mkdtemp(dir=_work_folder())
     try:
         began = time.monotonic()
         night["download"], manifest = download(backup, work, night)
         download_s = round(time.monotonic() - began, 1)
+        if night["download"] == "ok" and own and (manifest["dump"]["sha256"], manifest["files"]["sha256"]) != \
+                (proven["dump_sha256"], proven["files_sha256"]):
+            print("download  the same name as the last good backup, but other files")
+            night["download"] = "checksum_differs"
         if night["download"] != "ok":
-            return verdict.decide(night), manifest, []
+            decided = verdict.decide(night)
+            if own and decided[1] in ("backup_incomplete", "checksum_differs"):
+                run["last_proven"] = {"unusable": True}
+            return decided, manifest, []
         print("download  3 files, SHA-1 and SHA-256 match")
         if run["stage"] == "download":
             run["stage"] = "bench"
         for _ in range(2):
-            night["bench"], night["checks"], findings = try_backup(run, backup, manifest, work, pretend, proven)
+            night["bench"], night["checks"], findings = try_backup(run, backup, manifest, work, pretend, compare)
             decided = verdict.decide(night)
             if decided[1] not in RETRY:
                 break
@@ -259,8 +276,8 @@ def _counts(tables):
 
 
 def try_backup(run, backup, manifest, work, pretend=None, proven=None):
-    """One try on a freshly wiped bench: (bench outcome, checks, findings). PROVEN is the last proven record, or
-    None if there is none yet."""
+    """One try on a freshly wiped bench: (bench outcome, checks, findings). PROVEN is the last proven record to
+    compare with, or None if there is none to compare with."""
     attempt = {"backup_id": backup.backup_id, "recipe_origin": "default", "wipe": None, "isolation": None,
                "checks": [], "timings": {}, "usual_check": None}
     run["attempts"].append(attempt)
@@ -290,7 +307,7 @@ def try_backup(run, backup, manifest, work, pretend=None, proven=None):
     looked = usual.get("list_exit") if isinstance(usual, dict) else None
     attempt["usual_check"] = {"list_exit": looked if type(looked) is int else None}
     memo = arrived.get("memo") if isinstance(arrived, dict) else None
-    if restores.get("status") != "pass" and type(memo) is int and memo >= 0:     # memo rows against memo rows
+    if restores.get("status") == "fail" and type(memo) is int and memo >= 0:     # memo rows against memo rows
         attempt["facts"] = {"expected": {**manifest["facts"], "notes": manifest["tables"].get("memo", {}).get("rows")},
                             "restored": {"notes": memo}}
     print(f"restore   {'ok' if restores.get('status') == 'pass' else restores.get('status')}"
@@ -366,7 +383,8 @@ def _night(args):
         run["headline"] = verdict.headline(run)
         run["state"], run["finished_at"] = "done", ledger.iso(settings.now())
         ledger.save(run)
-    if record and not args.pretend and ledger.save_last_good(run, record):    # Restore uses the record in Box
+    # Restore uses the record in Box, so only a run the page can show as its headline adds one.
+    if record and not args.pretend and args.kind in HEADLINE_KINDS and ledger.save_last_good(run, record):
         run["last_proven"] = {"backup_id": record["backup_id"], "taken_at": record["taken_at"], "tried_tonight": True}
         ledger.save(run)
     if not args.pretend:                       # a rehearsed bad night writes nothing to Box

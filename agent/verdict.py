@@ -193,7 +193,7 @@ def headline(run):
     words = " ".join(w for w in (FIRST_WORDS[pair[0]], WORDS[pair[1]]) if w)
     if pair == ("recoverable", "ok") and _photos_open(run) != "pass":
         words += " Photos not opened."           # true until slice 9 opens them
-    if pair[0] in ("broken", "no_backup"):
+    if pair[0] in ("broken", "no_backup", "looks_wrong"):
         words += _walked(run.get("walk_back"))
     return words
 

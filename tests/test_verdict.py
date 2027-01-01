@@ -288,7 +288,9 @@ class Words(unittest.TestCase):
                          "No backup arrived. There is no older backup.")
         self.assertEqual(says("broken", "restore_failed", {**none, "result": "cut_short"}),
                          "Broken. The newest backup does not restore. We couldn't check older backups tonight.")
-        for verdict_, reason in (("recoverable", "ok"), ("looks_wrong", "looks_wrong"), ("not_tested", "bench_suspect")):
+        self.assertEqual(says("looks_wrong", "looks_wrong", found), "Restores, but looks wrong. It does not look like the "
+                         "last good backup. The newest one that works is from 1 Jan 02:00.")
+        for verdict_, reason in (("recoverable", "ok"), ("not_tested", "bench_suspect")):
             self.assertEqual(says(verdict_, reason, found), says(verdict_, reason, None))      # nothing to add there
 
     def test_odd_walks_back_say_nothing(self):

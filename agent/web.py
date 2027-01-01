@@ -78,7 +78,9 @@ def _view(run, now):
             "recover_seconds": _number(run.get("recover_seconds")),
             "last_proven_at": proven_at,
             "loss_text": verdict.loss_text(proven_at, now) if proven_at else
-            "No backup has been proven yet." if run.get("last_proven") is None else verdict.WORDS["last_proven_unreadable"],
+            "No backup has been proven yet." if run.get("last_proven") is None else
+            "The last good backup is gone from Box or damaged there." if run.get("last_proven") == {"unusable": True}
+            else verdict.WORDS["last_proven_unreadable"],
             "checks": [{"label": LABELS[c["id"]], "status": c.get("status") if c.get("status") in STATUSES else "error"}
                        for c in checks],
             "usual_checks": usual, "findings": [f for f in findings if verdict.finding(f)],

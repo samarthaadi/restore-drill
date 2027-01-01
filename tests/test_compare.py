@@ -76,12 +76,13 @@ class EmptiedNight(test_walk_back.Nights):
     def looks(self, run):
         return [c["status"] for c in run["attempts"][-1]["checks"] if c["id"] == "looks_like_last_proven"]
 
-    def assert_looks_wrong(self, run, findings):
+    def assert_looks_wrong(self, run, findings, walked=""):
         self.assert_verdict(run, "looks_wrong", "looks_wrong")
         self.assertEqual((run["findings"], self.looks(run), self.code), (findings, ["fail"], 0))
-        self.assertEqual(run["headline"], "Restores, but looks wrong. It does not look like the last good backup.")
-        self.assertEqual(len(run["attempts"]), 1)                 # Restore already has the last proven one: no walk back
-        self.assertIsNone(run.get("walk_back"))
+        self.assertEqual(run["headline"], "Restores, but looks wrong. It does not look like the last good backup." + walked)
+        self.assertEqual(len(run["attempts"]), 1)
+        if not walked:                                            # Restore already has the last proven one: no walk back
+            self.assertIsNone(run.get("walk_back"))
 
     def test_emptied_after_a_good_night(self):
         known = self.add(1)
@@ -101,12 +102,51 @@ class EmptiedNight(test_walk_back.Nights):
     def test_an_emptied_first_backup(self):
         self.emptied(self.ALL_NOTES)
         run = self.drilled()
-        self.assert_looks_wrong(run, [NO_NOTES])
+        self.assert_looks_wrong(run, [NO_NOTES], " There is no older backup.")
         self.assertEqual((run["last_proven"], self.last_good()), (None, {}))
 
     def test_no_active_admin(self):
         self.emptied("UPDATE \"user\" SET row_status = 'ARCHIVED'")
-        self.assert_looks_wrong(self.drilled(), [NO_ADMIN])
+        self.assert_looks_wrong(self.drilled(), [NO_ADMIN], " There is no older backup.")
+
+    def assert_finds(self, good):
+        run = self.drilled()
+        self.assert_verdict(run, "looks_wrong", "looks_wrong")
+        self.assertEqual((run["walk_back"]["result"], self.proven(run)), ("found", good["backup_id"]))
+        self.assertTrue(run["headline"].endswith(f"The newest one that works is from {test_walk_back.day(good['backup_id'])}."),
+                        run["headline"])
+        self.assertEqual(ledger.last_good()["backup_id"], good["backup_id"])
+        self.assertIn(NO_NOTES, run["findings"])                  # still tonight's
+
+    def test_emptied_before_anything_was_proven(self):
+        good, _ = self.add(1), self.emptied(self.ALL_NOTES)
+        self.assert_finds(good)
+
+    def test_emptied_and_the_last_proven_one_is_gone(self):
+        good, _ = self.add(1), self.emptied(self.ALL_NOTES)
+        at = self.taken - dt.timedelta(hours=6)
+        self.prove({**self.manifest, "backup_id": settings.stamp(at), "taken_at": ledger.iso(at)})
+        self.assert_finds(good)
+
+    def test_tonights_is_not_compared_with_a_newer_one(self):
+        # A later backup, with the first photos, was proven by hand and then deleted from Box.
+        tonight, at = self.emptied("DELETE FROM attachment"), self.taken + dt.timedelta(hours=1)
+        self.prove({**self.manifest, "backup_id": settings.stamp(at), "taken_at": ledger.iso(at)})
+        run = self.drilled()
+        self.assert_verdict(run, "recoverable", "ok")
+        self.assertEqual((run["findings"], self.proven(run)), ([], tonight["backup_id"]))
+        self.assertEqual(ledger.last_good()["backup_id"], tonight["backup_id"])
+
+    def test_the_benchs_own_failure_says_nothing_about_the_notes(self):
+        self.add(0)
+        answer = {"state": "done", "timings": {}, "profile": None, "usual_check": {"list_exit": 0}, "arrived": {"memo": 0},
+                  "checks": [{"id": "restores", "label": "", "status": "error", "detail": "the bench failed",
+                              "expected": None, "actual": None}]}
+        with mock.patch.object(night.bench_client, "attempt", return_value=answer):
+            run = self.drilled()
+        self.assert_verdict(run, "not_tested", "check_missing")
+        self.assertIsNone(web.public_view(run, self.now)["notes_restored"])
+        self.assertNotIn("came back", ledger.markdown(run))
 
     def test_only_the_photos_are_gone(self):
         self.prove(self.add(1))

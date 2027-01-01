@@ -232,6 +232,50 @@ class WalkBack(Nights):
                                               "tried_tonight": True})
         self.assertEqual(ledger.last_good()["backup_id"], good["backup_id"])
 
+    GONE = "The last good backup is gone from Box or damaged there."
+
+    def assert_nothing_is_promised(self, run):
+        self.assertEqual(run["last_proven"], {"unusable": True})
+        view = web.public_view(run, self.now)
+        self.assertEqual((view["last_proven_at"], view["loss_text"]), (None, self.GONE))
+        self.assertIn(f"- Last good backup: {self.GONE}", ledger.markdown(run))
+        self.assertNotIn("Loss at drill time", ledger.markdown(run))
+
+    def test_the_last_proven_one_is_damaged_and_nothing_else_works(self):
+        self.prove(self.add(1, leave_out=("memos.dump",)))
+        self.add(0, cut=True)
+        run = self.drilled()
+        self.assert_verdict(run, "broken", "restore_failed")
+        self.assertEqual(run["walk_back"]["result"], "none")
+        self.assert_nothing_is_promised(run)
+
+    def test_the_last_proven_one_is_gone_and_nothing_else_works(self):
+        at = self.taken - dt.timedelta(hours=6)
+        self.add(1, cut=True), self.add(0, cut=True)
+        self.prove({**self.manifest, "backup_id": settings.stamp(at), "taken_at": ledger.iso(at)})
+        run = self.drilled()
+        self.assert_verdict(run, "broken", "restore_failed")
+        self.assert_nothing_is_promised(run)
+
+    def test_the_last_proven_ones_files_were_replaced(self):
+        # Same folder name, other files: not what was proven, so its failure says nothing about the bench.
+        good, replaced = self.add(2), self.add(1, cut=True)
+        self.prove({**replaced, "dump": self.manifest["dump"]})
+        newest = self.add(0, cut=True)
+        run = self.drilled()
+        self.assert_verdict(run, "broken", "restore_failed")
+        self.assertEqual(self.tried(run), [newest["backup_id"], good["backup_id"]])
+        self.assertRegex("\n".join(self.lines), rf"walk back {replaced['backup_id']}    broken    checksum_differs")
+        self.assertEqual(ledger.last_good()["backup_id"], good["backup_id"])
+
+    def test_tonights_is_the_last_proven_one_with_other_files(self):
+        tonight = self.add(0)                                     # it would restore, but these aren't the proven bytes
+        self.prove({**tonight, "files": {**tonight["files"], "sha256": "0" * 64}})
+        run = self.drilled()
+        self.assert_verdict(run, "broken", "checksum_differs")
+        self.assertEqual(run["attempts"], [])
+        self.assert_nothing_is_promised(run)
+
     def test_tonights_is_the_last_proven_one_and_fails(self):
         # It passed earlier today and is the same file: the bench is the likelier fault.
         self.add(1)
@@ -363,6 +407,18 @@ class LastProven(Nights):
         self.assertEqual(self.proven(run), known["backup_id"])
         self.assertEqual(len(self.last_good()), 1)
 
+    def test_a_plain_rehearsal_leaves_no_record_either(self):
+        # It is never the page's headline, so Restore would use a backup that the page doesn't name.
+        known = self.add(1)
+        self.prove(known)
+        before = self.last_good()
+        self.add(0)
+        for kind in ("rehearsal", "gate"):
+            with self.subTest(kind):
+                run = self.drilled(kind=kind)
+                self.assert_verdict(run, "recoverable", "ok")
+                self.assertEqual((self.proven(run), self.last_good()), (known["backup_id"], before))
+
     def test_a_rehearsal_leaves_no_record(self):
         good = self.add(1)
         before = json.dumps([self.box.folders, sorted(self.box.files)])
@@ -374,6 +430,25 @@ class LastProven(Nights):
 
 
 class Planted(Nights):
+    def test_a_crash_does_not_lose_the_badge(self):
+        original = night.download
+        for when in (2, 1):                                       # on the older backup, then already on tonight's
+            with self.subTest(when):
+                shutil.rmtree(os.path.join(settings.BASE, "runs"), ignore_errors=True)
+                self.add(1), self.add(0, cut=True, planted=True)
+                asked = []
+
+                def download(*args, **kwargs):
+                    asked.append(1)
+                    if len(asked) == when:
+                        raise OSError("no space")
+                    return original(*args, **kwargs)
+                with mock.patch.object(night, "download", download), self.assertRaises(OSError):
+                    self.drill()
+                [run] = self.runs()
+                self.assertEqual(run["reason"], "interrupted")
+                self.assertIs(web.public_view(run, self.now)["planted"], True)
+
     def test_the_note_does_not_change_the_verdict(self):
         for cut, expected in ((False, ("recoverable", "ok")), (True, ("broken", "restore_failed"))):
             for planted in (False, True):
