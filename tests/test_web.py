@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from unittest import mock
 
 from agent import ledger, web
@@ -879,8 +880,20 @@ class Ops(unittest.TestCase):
         with open(os.path.join(self.fly, name), "w") as f:
             f.write(value)
 
-    def page(self, body, status=200):
-        self.tell("url", "Your sprite: " + helpers.Fixed(self, status, body).url + "\n")
+    def page(self, body, status=200, picture=(200, "image/png")):
+        """The public page: BODY with STATUS for every GET, but /preview.png answers PICTURE, (status, type)."""
+        class Handler(helpers.Quiet):
+            def do_GET(self):
+                if self.path == "/preview.png":
+                    self.send_response(picture[0])
+                    self.send_header("Content-Type", picture[1])
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    self.wfile.write(b"\x89PNG")
+                else:
+                    self.send(status, body)
+                self.close_connection = True
+        self.tell("url", f"Your sprite: http://127.0.0.1:{helpers.serve(self, Handler).server_port}\n")
 
     def signed_out(self, owner, restore):
         """What the owner page and the restore service answer a signed-out visitor (slice 4). DEPLOY_OWNER_URL and
@@ -1501,9 +1514,9 @@ class Shown(unittest.TestCase):
         self.assertIn("Row counts match yes", doms["recoverable"].shown("checks"))
         self.assertEqual(doms["recoverable"].shown("photos"),
                          "20 of 20 photo files are in the backup and undamaged. Not opened in the app.")
+        self.assertEqual(doms["recoverable"].shown("stages-title"), "How long each step took")    # slice 11
         self.assertEqual(doms["recoverable"].shown("stages"),
-                         "How long each step took: download 0.5 s · wipe 3.1 s · restore 0.4 s · photos 0.1 s · "
-                         "checks 0.6 s")
+                         "download 0.5 s wipe 3.1 s restore 0.4 s photos 0.1 s checks 0.6 s")
         self.assertEqual(doms["broken"].shown("checks"), "The database restores no")
         self.assertEqual(doms["looks_wrong"].shown("findings"), "Note text: 0% blank before, 92% now.")
         self.assertEqual(doms["recoverable"].shown("findings"), "")
@@ -1703,7 +1716,8 @@ class Looks(unittest.TestCase):
         self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1">', self.page)
         for name in ('name="description"', 'property="og:title"', 'property="og:description"'):
             self.assertRegex(self.page, rf'<meta {name} content="[^"{{}}]{{10,}}">')
-        self.assertNotIn("og:image", self.page)
+        self.assertIn('<meta property="og:image" content="https://drill-agent-canvb.sprites.app/preview.png">',
+                      self.page)                                                   # slice 11: a picture now
 
     def test_how_it_works(self):
         with open(os.path.join(helpers.ROOT, "ops", "create.sh")) as f:
@@ -1723,7 +1737,9 @@ class Looks(unittest.TestCase):
     def test_the_link_and_nothing_from_outside(self):
         self.assertIn('<a id="code" href="https://github.com/samarthaadi/restore-drill">See the code on GitHub</a>',
                       self.page)
-        self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", self.page), ["https://github.com/samarthaadi/restore-drill"])
+        self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", self.page),
+                         ["https://drill-agent-canvb.sprites.app/preview.png",     # slice 11: only named, never loaded
+                          "https://github.com/samarthaadi/restore-drill"])
         for loads in ("src=", "<link", "@import", "url(", "@font-face"):
             self.assertNotIn(loads, self.page)
 
@@ -1739,3 +1755,268 @@ class WithoutJavaScript(unittest.TestCase):
                       "See the code on GitHub", "The notes are sample notes, made for this demo."):
             self.assertIn(words, seen)
         Shown.assert_headings_say_something(self, dom)
+
+
+# Slice 11: the page extras.
+def _steps(dom, ul):
+    """(text, width of its bar in %) of each step in the list UL, an element or its ID. The bar is decoration: hidden
+    from readers."""
+    found = []
+    for li in [k for k in (dom.find(ul) if isinstance(ul, str) else ul)["kids"] if isinstance(k, dict) and k["tag"] == "li"]:
+        bars, todo = [], list(li["kids"])
+        while todo:
+            node = todo.pop()
+            if isinstance(node, dict):
+                if node["attrs"].get("aria-hidden") == "true":
+                    bars.append(node)
+                todo += node["kids"]
+        assert len(bars) == 1, li
+        styles, todo = [], [bars[0]]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, dict):
+                styles.append(node["attrs"].get("style") or "")
+                todo += node["kids"]
+        assert dom.text(bars[0]) == "", bars[0]                                  # the words say everything
+        widths = [float(w) for w in re.findall(r"width:\s*([\d.]+)%", " ".join(styles))]
+        found.append((dom.text(li), widths[0] if len(widths) == 1 else widths))
+    return found
+
+
+class Steps(unittest.TestCase):
+    """Decision 2: each step's name, a bar as long as its share of the longest step, and its time."""
+
+    def test_names_times_widths(self):
+        plain = _state(_folder(self, good()))
+        odd = [{"name": "download", "seconds": None}, {"name": "wipe", "seconds": "3"}, {"name": "restore"},
+               {"name": "<b>photos</b>", "seconds": 1000000}, {"name": "checks", "seconds": -1},
+               {"name": "checks", "seconds": 250000}]
+        doms = _shown({"drawn": _server(self, state={**plain, "stages": [
+                           {"name": "download", "seconds": 2}, {"name": "wipe", "seconds": 8.0},
+                           {"name": "restore", "seconds": 0.0}, {"name": "photos", "seconds": 4.04}]}),
+                       "zero": _server(self, state={**plain, "stages": [{"name": "download", "seconds": 0}]}),
+                       "odd": _server(self, state={**plain, "stages": odd}),
+                       "none": _server(self, state={**plain, "stages": []})})
+        drawn = doms["drawn"]
+        self.assertEqual(drawn.shown("stages-title"), "How long each step took")
+        self.assertEqual(drawn.find("stages-title")["tag"], "h2")
+        self.assertEqual([t for t, _ in _steps(drawn, "stages")], ["download 2.0 s", "wipe 8.0 s", "restore 0.0 s",
+                                                                   "photos 4.0 s"])
+        for (_, width), share in zip(_steps(drawn, "stages"), (25, 100, 0, 50.5)):
+            self.assertAlmostEqual(width, share, 1)
+        at = {e["attrs"].get("id"): i for i, e in enumerate(drawn.all)}
+        self.assertLess(at["photos"], at["stages-title"])                          # where the line stood
+        self.assertEqual(at["stages-title"] + 1, at["stages"])
+        self.assertLess(at["stages"], at["report"])
+        self.assertEqual(_steps(doms["zero"], "stages"), [("download 0.0 s", 0)])   # no number: no step
+        self.assertEqual(_steps(doms["odd"], "stages"), [("<b>photos</b> 1000000.0 s", 100), ("checks 250000.0 s", 25)])
+        self.assertEqual([e for e in doms["odd"].all if e["tag"] == "b"], [])
+        self.assertEqual((doms["none"].shown("stages-title"), doms["none"].shown("stages")), ("", ""))
+        self.assertTrue(doms["none"].hidden(doms["none"].find("stages-title")))
+        served = Dom(helpers.get(_server(self, _folder(self, good())) + "/")[1].decode())      # without JavaScript
+        self.assertTrue(served.hidden(served.find("stages-title")))
+
+
+
+PLAY = """<!DOCTYPE html><html><body>
+<iframe src="/" style="width:%dpx;height:900px;border:0"></iframe>
+<p id="snaps"></p>
+<script>
+  // What a visitor does, [milliseconds after the page loaded, "click" on the replay's summary, or "snap"]. A snap keeps
+  // the replay and the steps as they are then, each bar in the replay (how full it is, and how it moves: headless
+  // Chrome's own time hardly moves animations, so only the computed transition says it fills), the page's width and
+  // headline.
+  const acts = %s, snaps = [];
+  onload = () => {
+    const page = document.querySelector("iframe").contentDocument;
+    for (const [ms, what] of acts) setTimeout(() => {
+      if (what === "click") return page.querySelector("#replay summary").click();
+      const full = [...page.querySelectorAll("#replay [aria-hidden=true]")].map((bar) => [
+        bar.firstElementChild.getBoundingClientRect().width / bar.getBoundingClientRect().width,
+        getComputedStyle(bar.firstElementChild).transitionProperty,
+        getComputedStyle(bar.firstElementChild).transitionDuration]);
+      snaps.push([page.getElementById("replay").outerHTML, page.getElementById("stages").outerHTML, full,
+                  page.documentElement.scrollWidth, page.getElementById("headline").textContent]);
+      if (snaps.length === acts.filter((a) => a[1] === "snap").length)
+        document.getElementById("snaps").textContent = JSON.stringify(snaps);
+    }, ms);
+  };
+</script></body></html>"""
+RUN = [{"name": "download", "seconds": 0.4}, {"name": "wipe", "seconds": 1.2}, {"name": "restore", "seconds": 0.0},
+       {"name": "photos", "seconds": 0.2}, {"name": "checks", "seconds": 0.2}]            # 2 s in all
+INTRO = "A replay of the drill of 1 Jan 2027, 05:00 UTC, with the time each step really took. Nothing is running now."
+HALF = f"Play the latest drill {INTRO} download 0.4 s wipe"                             # 1 s into it
+DONE = f"Play the latest drill {INTRO} download 0.4 s wipe 1.2 s restore 0.0 s photos 0.2 s checks 0.2 s Recoverable."
+
+
+def _played(test, acts, *states, width=1000, flags=()):
+    """({"replay", "steps", "full", "wide", "headline"} at each snap of ACTS, in Chrome; the paths asked for).
+    /api/state is STATES[0], then the next one at each next request; the last one stays."""
+    base, paths = _folder(test), []
+
+    class Handler(web.handler("public")):
+        def do_GET(self):
+            paths.append(self.path)
+            if self.path == "/play":
+                return self._send(200, PLAY % (width, json.dumps(acts)), {"Content-Type": "text/html; charset=utf-8"})
+            if self.path == "/api/state":
+                return self._answer(200, states[min(paths.count("/api/state"), len(states)) - 1])
+            with SERVING, mock.patch.object(settings, "BASE", base), mock.patch.object(settings, "now", return_value=NOW):
+                super().do_GET()
+
+        def log_message(self, *args):
+            pass
+    url = f"http://127.0.0.1:{helpers.serve(test, Handler).server_port}/play"
+    page = Dom(helpers.chrome(url, budget=acts[-1][0] + 1000, flags=flags))
+    snaps = json.loads("".join(page.find("snaps")["kids"]))
+    return [{"replay": Dom(replay).find("replay"), "steps": Dom(steps).find("stages"), "full": full, "wide": wide,
+             "headline": headline} for replay, steps, full, wide, headline in snaps], paths
+
+
+def _text(element):
+    return Dom("").text(element)
+
+
+def _last(element):
+    return [k for k in element["kids"] if isinstance(k, dict)][-1]
+
+
+class Replay(unittest.TestCase):
+    """Decision 3: "Play the latest drill" replays the stored run with its real times, and starts nothing."""
+
+    def state(self, **change):
+        return {**_state(_folder(self, good())), "stages": RUN, **change}
+
+    def test_closed_at_first(self):
+        doms = _shown({"closed": _server(self, state=self.state()), "none": _server(self, state=self.state(stages=[])),
+                       "unmeasured": _server(self, state=self.state(stages=[{"name": "wipe", "seconds": None}]))})
+        dom = doms["closed"]
+        replay = dom.find("replay")
+        self.assertEqual(replay["tag"], "details")
+        self.assertNotIn("open", replay["attrs"])
+        self.assertEqual(dom.shown("replay"), "Play the latest drill")               # nothing else until it is opened
+        self.assertEqual([k for k in replay["kids"] if isinstance(k, dict)][0]["tag"], "summary")
+        around = [k for k in dom.find("stages")["parent"]["kids"] if isinstance(k, dict)]
+        self.assertIs(around[around.index(dom.find("stages")) + 1], replay)        # right under the steps
+        for name in ("none", "unmeasured"):
+            self.assertTrue(doms[name].hidden(doms[name].find("replay")), name)
+        served = Dom(helpers.get(_server(self, _folder(self, good())) + "/")[1].decode())      # without JavaScript
+        self.assertTrue(served.hidden(served.find("replay")))
+        self.assertNotIn("open", served.find("replay")["attrs"])
+
+    def test_opened(self):
+        (half, done), _ = _played(self, [[500, "click"], [1500, "snap"], [3000, "snap"]], self.state())
+        self.assertEqual(_text(half["replay"]), HALF)                                # the step that runs has no time yet
+        self.assertEqual(half["full"][1][1:], ["width", "1.2s"])                     # its bar fills as it runs
+        self.assertEqual(_text(done["replay"]), DONE)
+        [steps] = [k for k in done["replay"]["kids"] if isinstance(k, dict) and k["tag"] == "ul"]
+        for (_, width), share in zip(_steps(Dom(""), steps), (33.3, 100, 0, 16.7, 16.7)):
+            self.assertAlmostEqual(width, share, 0)
+        last = _last(done["replay"])
+        self.assertEqual((_text(last), last["attrs"].get("class")), ("Recoverable.", "pass"))   # FIRST, in its colour
+
+    def test_planted_and_no_time(self):
+        state = {**_state(_folder(self, broken(planted="cut_off"))), "stages": RUN[:1], "finished_at": None}
+        (done,), _ = _played(self, [[500, "click"], [1500, "snap"]], state)
+        self.assertEqual(_text(done["replay"]), "Play the latest drill A replay of the drill, with the time each step "
+                         "really took. Nothing is running now. Planted by us for the demo. download 0.4 s Broken.")
+        self.assertEqual(_last(done["replay"])["attrs"].get("class"), "fail")
+
+    def test_a_refresh_does_not_restart_or_change_it(self):
+        later = self.state(stages=[{"name": "download", "seconds": 1.0}, {"name": "wipe", "seconds": 2.0}],
+                           finished_at="2027-01-02T05:00:49Z", verdict="broken", headline="Broken. Something else.")
+        acts = [[4000, "click"], [5500, "snap"], [6500, "snap"], [7000, "click"], [7100, "snap"], [7500, "click"],
+                [7600, "snap"]]
+        (mid, done, closed, again), paths = _played(self, acts, self.state(), later)
+        self.assertEqual(_text(mid["steps"]), "download 1.0 s wipe 2.0 s")          # the refresh came meanwhile
+        self.assertEqual(_text(mid["replay"]), HALF)                                 # and changed nothing in it
+        self.assertEqual((_text(done["replay"]), done["headline"]), (DONE, "Broken. Something else."))
+        self.assertEqual(_text(closed["replay"]), "Play the latest drill")           # closing it stops it
+        self.assertEqual(_text(again["replay"]), "Play the latest drill A replay of the drill of 2 Jan 2027, 05:00 UTC, "
+                         "with the time each step really took. Nothing is running now. download")   # from the start
+        self.assertEqual([p for p in paths if p not in ("/api/state", "/favicon.ico")], ["/play", "/"])   # Chrome's
+        self.assertLessEqual(paths.count("/favicon.ico"), 1)                         # own, not the page's
+        self.assertEqual(paths.count("/api/state"), 2)                               # at 0 and 5 s
+
+    def test_phone_focus_reduced_motion(self):
+        (done,), _ = _played(self, [[500, "click"], [3000, "snap"]], self.state(planted=True), width=320)
+        self.assertLessEqual(done["wide"], 320)                                      # no sideways scrolling
+        self.assertIn("Planted by us for the demo.", _text(done["replay"]))
+        (half,), _ = _played(self, [[500, "click"], [1500, "snap"]], self.state(),
+                             flags=["--force-prefers-reduced-motion"])
+        self.assertEqual(_text(half["replay"]), HALF)                                # the steps still come at their times
+        self.assertEqual(half["full"][1][1], "none")                                 # but the bars don't move:
+        self.assertAlmostEqual(half["full"][1][0], 1, 2)                             # full at once
+        with open(web.PAGE) as f:
+            page = f.read()
+        style = re.search(r"<style>(.*?)</style>", page, re.S)[1]
+        focus = re.search(r"([^{}]*:focus-visible[^{}]*)\{([^}]*)\}", style)
+        self.assertRegex(focus[1], r"(^|[\s,])summary:focus-visible")
+        self.assertIn("outline", focus[2])
+        public = page.split("{{owner}}<script>")[0]
+        public = re.sub(r"\{\{owner\}\}.*?\{\{/owner\}\}", "", public, flags=re.S).lower()
+        for word in ("<form", "<button", "token"):                                   # still none on the public page
+            self.assertNotIn(word, public)
+
+
+PREVIEW = os.path.join(helpers.ROOT, "web", "preview.png")
+
+
+def _chunks(png):
+    """The type of each chunk of the PNG file PNG, in order."""
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    at, found = 8, []
+    while at < len(png):
+        length = int.from_bytes(png[at:at + 4], "big")
+        found.append(png[at + 4:at + 8].decode("ascii"))
+        at += 12 + length
+    return found
+
+
+class Picture(unittest.TestCase):
+    """Decisions 5 to 7: web/preview.png, its route, and the lines in the head that name it."""
+
+    def test_the_file(self):
+        with open(PREVIEW, "rb") as f:
+            png = f.read()
+        self.assertEqual(png[12:16], b"IHDR")
+        self.assertEqual((int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")), (1200, 630))
+        self.assertLess(len(png), 300_000)
+        chunks = _chunks(png)
+        self.assertEqual((chunks[0], chunks[-1]), ("IHDR", "IEND"))
+        self.assertEqual(set(chunks) & {"tEXt", "zTXt", "iTXt", "tIME", "eXIf"}, set())    # no words and no time
+
+    def test_the_route(self):
+        helpers.use(self, {"RD_BASE": helpers.workdir(self)})
+        with open(PREVIEW, "rb") as f:
+            png = f.read()
+        for mode in ("public", "owner"):
+            url = f"http://127.0.0.1:{helpers.serve(self, web.handler(mode)).server_port}/preview.png"
+            with urllib.request.urlopen(url, timeout=5) as r:
+                self.assertEqual((r.status, r.headers["Content-Type"], r.read()), (200, "image/png", png), mode)
+            if mode == "public":
+                for method in ("POST", "PUT", "DELETE", "HEAD", "PATCH", "BREW"):
+                    self.assertEqual(helpers.request(method, url)[0], 405, method)
+
+    def test_the_head(self):
+        with open(web.PAGE) as f:
+            head = f.read().split("</head>")[0]
+        for line in ('<meta property="og:image" content="https://drill-agent-canvb.sprites.app/preview.png">',
+                     '<meta property="og:image:width" content="1200">', '<meta property="og:image:height" content="630">',
+                     '<meta name="twitter:card" content="summary_large_image">'):
+            self.assertEqual(head.count(line), 1, line)
+        self.assertRegex(head, r'<meta property="og:image:alt" content="Restore Drill[^"{}]{10,}">')
+        self.assertNotIn("{{", head.split("{{owner}}")[0])                             # never from the Host header
+
+
+class CheckThePicture(Ops):
+    """Decision 8: ops/deploy.sh check also asks for /preview.png, signed out."""
+
+    def test_it(self):
+        self.assertEqual(self.ops("deploy.sh", "check"), 0, self.output)
+        self.assertIn("/preview.png", self.output)
+        for picture in ((404, "text/plain"), (500, "image/png"), (200, "text/html"), (200, "image/jpeg")):
+            with self.subTest(picture):
+                self.page(b"<html>Recoverable.</html>", picture=picture)
+                self.assertEqual(self.ops("deploy.sh", "check"), 1)
+                self.assertIn("FAILED  /preview.png", self.output)
