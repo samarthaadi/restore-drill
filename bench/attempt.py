@@ -94,7 +94,8 @@ def _try_app(db, data_dir, facts):
     """Memos on the restored copy, offline at 127.0.0.1. Everything that counts runs before it starts, and it is
     stopped whatever happens. Only counts and fixed words are kept."""
     token = expected = None
-    if facts is None or facts["active_admins"]:
+    no_admin = facts is not None and facts["active_admins"] == 0       # unreadable facts say nothing about it
+    if not no_admin:
         try:
             expected = int(pg.psql(pg.env(db, "memos"), memos.LISTED_SQL))
             token = memos.add_token(db)
@@ -109,30 +110,31 @@ def _try_app(db, data_dir, facts):
         return check("app_opens", "error", f"port {settings.BENCH_MEMOS_PORT} is taken")
     try:
         copy = memos.start(db, data_dir, settings.BENCH_MEMOS_PORT)
+        try:
+            found = _ask_app(copy, no_admin, token, expected)
+            memos.check_running(copy, "during the checks")           # if it is gone, that explains any answer
+        finally:
+            memos.stop(copy)
     except memos.Ended as e:
         return _app_problem("fail", str(e))
-    except RuntimeError as e:
+    except RuntimeError as e:                # too slow at the start, or killed from outside
         return _app_problem("error", str(e))
     except OSError:
         return check("app_opens", "error", "the Memos program could not be run")
+    return _app_problem(**found) if found["status"] != "pass" else check("app_opens", **found)
+
+
+def _ask_app(copy, *args):
+    """What memos.check_app finds, or what it means that Memos didn't answer as it should."""
     try:
-        found = memos.check_app(copy, facts, token, expected)
+        return memos.check_app(copy, *args)
     except urllib.error.HTTPError as e:      # its body is never read: it may hold note text
         e.close()
-        found = {"status": "error" if e.code < 500 else "fail", "detail": f"Memos answered {e.code}"}
-    except LookupError:                      # our count or token could not be made
-        found = {"status": "fail", "detail": "the app is set up, but there was nothing to list its notes with"}
+        return {"status": "error" if e.code < 500 else "fail", "detail": f"Memos answered {e.code}"}
     except OSError:
-        found = {"status": "error", "detail": "Memos did not answer in time"}
+        return {"status": "error", "detail": "Memos did not answer in time"}
     except (ValueError, http.client.HTTPException):          # cut off, or the wrong shape
-        found = {"status": "fail", "detail": "Memos gave an answer that could not be read"}
-    finally:
-        code = copy.proc.poll()
-        memos.stop(copy)
-    if code is not None:                     # it was gone before we stopped it: that explains any answer
-        found = {"status": "error", "detail": memos.KILLED} if code < 0 else \
-            {"status": "fail", "detail": "Memos ended by itself during the checks"}
-    return _app_problem(**found) if found["status"] != "pass" else check("app_opens", **found)
+        return {"status": "fail", "detail": "Memos gave an answer that could not be read"}
 
 
 def _app_problem(status, detail, expected=None, actual=None):

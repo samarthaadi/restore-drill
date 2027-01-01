@@ -20,6 +20,12 @@ from tests.test_attempt import Backup
 SEEDED_NOTES = 13          # 12 notes and 1 comment, all the owner's: Memos lists comments too (measured)
 
 
+def end(copy):
+    """Memos ends by itself."""
+    copy.proc.terminate()
+    copy.proc.wait()
+
+
 class Copy(Backup):
     def setUp(self):
         super().setUp()
@@ -29,13 +35,22 @@ class Copy(Backup):
         self.manifest = backup.make(self.files, self.db)
         settings.write_json(os.path.join(self.files, "manifest.json"), self.manifest)
 
+    def dump(self, db):
+        """DB in place of the backup's dump; the manifest stays."""
+        subprocess.run([pg.tool("pg_dump"), "-Fc", "-U", "memos", "-f", os.path.join(self.files, "memos.dump"), db],
+                       check=True)
+
     def app_opens(self, answer):
         [found] = [c for c in answer["checks"] if c["id"] == "app_opens"]
         return found
 
-    def night(self, answer):
+    def night(self, answer, **change):
         return verdict.decide({"interrupted": False, "box": "ok", "last_proven": "none", "arrival": "finished",
-                               "download": "ok", "bench": "ok", "checks": answer["checks"]})
+                               "download": "ok", "bench": "ok", "checks": answer["checks"], **change})
+
+    def assert_broken(self, answer):
+        self.assertEqual(self.app_opens(answer)["status"], "fail", self.app_opens(answer))
+        self.assertEqual(self.night(answer), ("broken", "app_did_not_open"))
 
     def run_with(self, after_start=None, manifest=None):
         """attempt.run, with AFTER_START(copy) called once Memos answers; every copy started is kept in started."""
@@ -49,6 +64,16 @@ class Copy(Backup):
             return copy
         with mock.patch.object(memos, "start", start):
             return self.run_attempt(manifest)
+
+    def count_raises(self, error):
+        """While it is open, our own count of the notes raises ERROR; the rest of the SQL works."""
+        real = pg.psql
+
+        def psql(env, sql, **variables):
+            if sql == memos.LISTED_SQL:
+                raise error
+            return real(env, sql, **variables)
+        return mock.patch.object(pg, "psql", psql)
 
 
 class Good(Copy):
@@ -115,18 +140,14 @@ class WhichNotes(Copy):
 class Empty(Copy):
     def test_an_empty_database(self):
         """Memos fills an empty database by itself and looks healthy; only needsSetup gives it away."""
-        empty = helpers.fresh_db(self)
-        subprocess.run([pg.tool("pg_dump"), "-Fc", "-U", "memos", "-f", os.path.join(self.files, "memos.dump"), empty],
-                       check=True)
+        self.dump(helpers.fresh_db(self))
         manifest = {k: v for k, v in self.manifest.items() if k != "photos"} | {"tables": {}}
         answer = self.run_attempt(manifest)
         self.assertEqual(self.statuses(answer)["counts"], "pass")
         self.assertIsNone(answer["profile"]["facts"])
         found = self.app_opens(answer)
         self.assertEqual((found["status"], found["expected"], found["actual"]), ("fail", None, None), found)
-        self.assertEqual(verdict.decide({"interrupted": False, "box": "ok", "last_proven": "none",
-                                         "arrival": "finished", "download": "ok", "bench": "ok",
-                                         "checks": answer["checks"]}), ("broken", "app_did_not_open"))
+        self.assertEqual(self.night(answer), ("broken", "app_did_not_open"))
 
 
 class NoFacts(Copy):
@@ -136,8 +157,7 @@ class NoFacts(Copy):
     def without(self, table):
         """A backup of the seeded copy that has lost TABLE, with the same tables in its manifest: the counts pass."""
         helpers.sql(f"DROP TABLE {table} CASCADE", self.db)
-        subprocess.run([pg.tool("pg_dump"), "-Fc", "-U", "memos", "-f", os.path.join(self.files, "memos.dump"),
-                        self.db], check=True)
+        self.dump(self.db)
         tables = {k: v for k, v in self.manifest["tables"].items() if k != table}
         return self.manifest | {"tables": tables, "facts": None}
 
@@ -145,14 +165,12 @@ class NoFacts(Copy):
         answer = self.run_attempt(self.without("memo_relation"))
         self.assertEqual(self.statuses(answer)["counts"], "pass")
         self.assertIsNone(answer["profile"]["facts"])
-        self.assertEqual(self.app_opens(answer)["status"], "fail", self.app_opens(answer))
-        self.assertEqual(self.night(answer), ("broken", "app_did_not_open"))
+        self.assert_broken(answer)
 
     def test_memo_gone(self):
         answer = self.run_attempt(self.without("memo"))
         self.assertEqual(self.statuses(answer)["counts"], "pass")
-        self.assertEqual(self.app_opens(answer)["status"], "fail", self.app_opens(answer))
-        self.assertEqual(self.night(answer), ("broken", "app_did_not_open"))
+        self.assert_broken(answer)
 
     def test_set_up_but_nothing_to_list_with(self):
         with mock.patch.object(memos, "add_token", side_effect=pg.PgError("psql failed")):
@@ -163,13 +181,8 @@ class NoFacts(Copy):
         self.assertEqual(len(self.started), 2)                       # Memos was asked all the same, twice
 
     def test_a_postgres_timeout_in_our_count(self):
-        real = pg.psql
-
-        def psql(env, sql, **variables):
-            if sql == memos.LISTED_SQL:
-                raise pg.PgTimeout("psql took longer than 60 s")
-            return real(env, sql, **variables)
-        with mock.patch.object(pg, "psql", psql), mock.patch.object(memos, "start", side_effect=AssertionError):
+        with self.count_raises(pg.PgTimeout("psql took longer than 60 s")), \
+                mock.patch.object(memos, "start", side_effect=AssertionError):
             answer = self.run_attempt(self.without("memo_relation"))
         self.assertEqual(self.app_opens(answer)["status"], "error", self.app_opens(answer))
 
@@ -192,9 +205,8 @@ class NoAdmin(Copy):
         proven = {"tables": self.manifest["tables"], "facts": {**self.manifest["facts"], "active_admins": 1}}
         looks, findings = night._looks_like(proven, answer["profile"], *answer["checks"][:2])
         self.assertEqual((looks["status"], findings), ("fail", [verdict.NO_ADMIN]))
-        night_ = {"interrupted": False, "box": "ok", "last_proven": "found", "arrival": "finished", "download": "ok",
-                  "bench": "ok", "photo_list": True, "checks": answer["checks"] + [looks]}
-        self.assertEqual(verdict.decide(night_), ("looks_wrong", "looks_wrong"))
+        self.assertEqual(self.night(answer, last_proven="found", photo_list=True, checks=answer["checks"] + [looks]),
+                         ("looks_wrong", "looks_wrong"))
 
     def test_no_user_at_all(self):
         """Memos's tables, but nobody in them: needsSetup would be true, so only /healthz is asked."""
@@ -224,7 +236,7 @@ class Ends(Copy):
 
     def test_during_the_checks(self):
         helpers.use(self, {"RD_MEMOS_PATIENCE_S": "1"})
-        found = self.app_opens(self.run_with(lambda copy: (copy.proc.terminate(), copy.proc.wait())))
+        found = self.app_opens(self.run_with(end))
         self.assertEqual(found["status"], "fail", found)
         self.assertIn("ended by itself", found["detail"])
         self.assertEqual((found["expected"], found["actual"]), (None, None))    # only for a list read to its end
@@ -235,8 +247,7 @@ class Ends(Copy):
 
         def check_app(copy, *args):
             found = real(copy, *args)
-            copy.proc.terminate()
-            copy.proc.wait()
+            end(copy)
             return found
         with mock.patch.object(memos, "check_app", check_app):
             found = self.app_opens(self.run_with())
@@ -326,8 +337,7 @@ class OddAnswers(Copy):
 
     def test_cut_off_because_it_ended(self):
         def check_app(copy, *args):
-            copy.proc.terminate()
-            copy.proc.wait()
+            end(copy)
             raise http.client.IncompleteRead(b"{}", 98)
         with mock.patch.object(memos, "check_app", check_app):
             found = self.app_opens(self.run_with())
@@ -397,13 +407,7 @@ class Errors(Copy):
         self.assertEqual(self.started, [])
 
     def test_count_cannot_be_made(self):
-        real = pg.psql
-
-        def psql(env, sql, **variables):
-            if sql == memos.LISTED_SQL:
-                raise pg.PgError(NO_CONNECTION)
-            return real(env, sql, **variables)
-        with mock.patch.object(pg, "psql", psql):
+        with self.count_raises(pg.PgError(NO_CONNECTION)):
             found = self.app_opens(self.run_with())
         self.assert_error(found)
         self.assertEqual(self.started, [])
@@ -419,19 +423,18 @@ class Errors(Copy):
 class Damaged(Copy):
     """A backup that lost what our own count or token needs, with facts that can be read: Broken, not Not tested."""
 
-    def assert_broken(self, sql):
+    def assert_broken_after(self, sql):
         helpers.sql(sql, self.db)
         self.remake()
         answer = self.run_with()
         self.assertIsNotNone(answer["profile"]["facts"])
-        self.assertEqual(self.app_opens(answer)["status"], "fail", self.app_opens(answer))
-        self.assertEqual(self.night(answer), ("broken", "app_did_not_open"))
+        self.assert_broken(answer)
 
     def test_user_setting_gone(self):
-        self.assert_broken("DROP TABLE user_setting CASCADE")
+        self.assert_broken_after("DROP TABLE user_setting CASCADE")
 
     def test_visibility_gone(self):
-        self.assert_broken("ALTER TABLE memo DROP COLUMN visibility")
+        self.assert_broken_after("ALTER TABLE memo DROP COLUMN visibility")
 
 
 class Trigger(Copy):

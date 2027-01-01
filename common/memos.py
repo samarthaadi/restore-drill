@@ -30,11 +30,15 @@ def _env(db, data_dir, addr, port):
             "MEMOS_ADDR": addr, "MEMOS_PORT": str(port)}
 
 
-KILLED = "Memos was killed from outside"         # a negative exit code, as from the out-of-memory killer
-
-
 class Ended(RuntimeError):
-    """Memos ended by itself before it answered (start() raises a plain RuntimeError if it was too slow or killed)."""
+    """Memos ended by itself: the backup may be why. Killed or too slow is a plain RuntimeError."""
+
+
+def check_running(copy, when):
+    """Raises if Memos no longer runs. A negative exit code means killed, as by the out-of-memory killer."""
+    code = copy.proc.poll()
+    if code is not None:
+        raise RuntimeError("Memos was killed from outside") if code < 0 else Ended(f"Memos ended by itself {when}")
 
 
 def start(db, data_dir, port):
@@ -52,10 +56,7 @@ def start(db, data_dir, port):
                     return copy
         except (OSError, http.client.HTTPException):         # an answer that can't be read: not up yet
             time.sleep(0.05)
-    if proc.poll() is not None:
-        if proc.returncode < 0:
-            raise RuntimeError(KILLED)
-        raise Ended("Memos ended by itself at the start")
+    check_running(copy, "at the start")
     stop(copy)
     raise RuntimeError(f"Memos did not start within {settings.MEMOS_START_S:g} s")
 
@@ -158,7 +159,6 @@ LISTED_SQL = f"""SELECT count(*) FROM memo m WHERE m.row_status = 'NORMAL'
   AND EXISTS (SELECT 1 FROM "user" u WHERE u.id = m.creator_id)
   AND (m.creator_id = {FIRST_ADMIN} OR m.visibility IN ('PUBLIC', 'PROTECTED'));"""
 PAGE_SIZE = 1000            # the most Memos gives in one page (measured); the rest come with nextPageToken
-NO_ADMIN = "the notes were not listed, because there is no active admin"
 
 
 def _object(answer):
@@ -167,32 +167,30 @@ def _object(answer):
     return answer
 
 
-def check_app(copy, facts, token, expected):
-    """What the restored COPY shows, for the app_opens check: {"status": pass or fail, "detail", "expected",
-    "actual"}. FACTS are the copy's (None if they couldn't be read); TOKEN is ours for FIRST_ADMIN and EXPECTED the
-    count of LISTED_SQL, each None if there is no one to list the notes as or it couldn't be made. With 0 active
-    admins only /healthz is asked. Only counts are kept from Memos's answers. Raises what urllib and call() raise
-    when Memos doesn't answer as it should, http.client.HTTPException or ValueError for an answer that can't be
-    read, and LookupError if the app is set up but there is no TOKEN."""
+def check_app(copy, no_admin, token, expected):
+    """What the restored COPY shows, for the app_opens check: {"status": pass or fail, "detail"}, and "expected" and
+    "actual" if its list was read to the end. TOKEN is ours for FIRST_ADMIN and EXPECTED the count of LISTED_SQL, each
+    None if it couldn't be made. With NO_ADMIN there is no one to list the notes as, so only /healthz is asked. Only
+    counts are kept from Memos's answers. Raises what urllib and call() raise when Memos doesn't answer as it should,
+    and http.client.HTTPException or ValueError for an answer that can't be read."""
     with urllib.request.urlopen(copy.url + "/healthz", timeout=settings.HTTP_TIMEOUT_S) as r:
         r.read()
-    if facts is not None and facts["active_admins"] == 0:
-        return {"status": "pass", "detail": NO_ADMIN, "expected": None, "actual": None}
+    if no_admin:
+        return {"status": "pass", "detail": "the notes were not listed, because there is no active admin"}
     if _object(call(copy.url, "/api/instance/profile")).get("needsSetup") is not False:
-        return {"status": "fail", "detail": "the app asks to be set up", "expected": None, "actual": None}
+        return {"status": "fail", "detail": "the app asks to be set up"}
     if token is None:
-        raise LookupError("there is no token to list the notes with")
-    shown, page = 0, ""
+        return {"status": "fail", "detail": "the app is set up, but there was nothing to list its notes with"}
+    shown, query = 0, {"pageSize": PAGE_SIZE}
     while True:
-        query = urllib.parse.urlencode({"pageSize": PAGE_SIZE} | ({"pageToken": page} if page else {}))
-        answer = _object(call(copy.url, "/api/memos?" + query, token=token))
+        answer = _object(call(copy.url, "/api/memos?" + urllib.parse.urlencode(query), token=token))
         listed = answer.get("memos", [])
         if not isinstance(listed, list):
             raise ValueError("memos is not a list")
         shown += len(listed)
-        page = answer.get("nextPageToken")
-        if not page:
+        if not answer.get("nextPageToken"):
             break
+        query["pageToken"] = answer["nextPageToken"]
     return {"status": "pass" if shown == expected else "fail", "detail": f"{shown} of {expected} notes and comments",
             "expected": expected, "actual": shown}
 

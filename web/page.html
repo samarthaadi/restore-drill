@@ -181,7 +181,13 @@
     }
   }
 
-  function step(ul, t, longest) {       // its name, a bar (only decoration: the words say everything) and its time
+  function measured(s) {                 // the steps that have a time; a bar's width is its share of the longest one
+    const stages = (s.stages || []).filter((t) => number(t.seconds) && t.seconds >= 0);
+    const longest = Math.max(...stages.map((t) => t.seconds)) || 1;
+    return stages.map((t) => ({...t, width: `${t.seconds / longest * 100}%`, said: `${t.seconds.toFixed(1)} s`}));
+  }
+
+  function step(ul, t) {                 // its name, a bar (only decoration: the words say everything) and its time
     const li = document.createElement("li"), bar = document.createElement("span");
     const [name, fill, time] = [0, 1, 2].map(() => document.createElement("span"));
     name.textContent = t.name;
@@ -190,18 +196,13 @@
     bar.append(fill);
     li.append(name, bar, time);
     ul.append(li);
-    return {fill, time, width: `${longest > 0 ? t.seconds / longest * 100 : 0}%`, said: `${t.seconds.toFixed(1)} s`};
-  }
-
-  function measured(s) {
-    const stages = (s.stages || []).filter((t) => number(t.seconds) && t.seconds >= 0);
-    return [stages, Math.max(0, ...stages.map((t) => t.seconds))];
+    return [fill, time];                 // both still empty
   }
 
   let latest = {}, playing;              // the state shown last; the replay's timer
 
   function play(s) {                     // each step as long as it really took, from the state S. Starts nothing.
-    const [stages, longest] = measured(s);
+    const stages = measured(s);
     const [intro, ul, end] = ["p", "ul", "p"].map((tag) => document.createElement(tag));
     const at = when(s.finished_at);
     intro.textContent = `A replay of the drill${at ? " of " + at : ""}, with the time each step really took. ` +
@@ -214,14 +215,14 @@
         end.className = CLASSES[s.verdict] || "";
         return $("replay").append(end);
       }
-      const drawn = step(ul, stages[i], longest);
-      drawn.fill.getBoundingClientRect();                   // drawn empty first, so that it fills
-      drawn.fill.style.transitionDuration = `${stages[i].seconds}s`;
-      drawn.fill.style.width = drawn.width;
+      const t = stages[i], [fill, time] = step(ul, t);
+      fill.getBoundingClientRect();                         // drawn empty first, so that it fills
+      fill.style.transitionDuration = `${t.seconds}s`;
+      fill.style.width = t.width;
       playing = setTimeout(() => {
-        drawn.time.textContent = drawn.said;
+        time.textContent = t.said;
         next(i + 1);
-      }, stages[i].seconds * 1000);
+      }, t.seconds * 1000);
     };
     next(0);
   }
@@ -263,15 +264,15 @@
       `The app shows ${s.app_notes_shown} of ${s.app_notes_expected} notes and comments.`;
     $("photos").textContent = number(s.photos_found) && number(s.photos_expected) ?
       `${s.photos_found} of ${s.photos_expected} photo files are in the backup and undamaged. Not opened in the app.` : "";
-    const [stages, longest] = measured(s);
+    const stages = measured(s);
     latest = s;                          // what the replay plays when it is opened next
     $("stages-title").hidden = !stages.length;
     if (!$("replay").open) $("replay").hidden = !stages.length;      // open, it stays and plays on
     $("stages").replaceChildren();
     for (const t of stages) {
-      const drawn = step($("stages"), t, longest);
-      drawn.fill.style.width = drawn.width;
-      drawn.time.textContent = drawn.said;
+      const [fill, time] = step($("stages"), t);
+      fill.style.width = t.width;
+      time.textContent = t.said;
     }
     $("report").hidden = s.report_saved !== false;
     list("nights", s.nights, (n) => [[when(n.time) + (n.kind === "second_chance" ? " (second try)" : "")],
@@ -291,7 +292,7 @@
     clearTimeout(playing);
     $("replay").replaceChildren($("replay").querySelector("summary"));
     if ($("replay").open) play(latest);
-    else $("replay").hidden = !measured(latest)[0].length;           // closed, it follows the latest state
+    else $("replay").hidden = !measured(latest).length;              // closed, it follows the latest state
   };
   refresh();
   setInterval(refresh, 5000);
