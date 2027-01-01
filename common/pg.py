@@ -148,14 +148,15 @@ def ready():
 
 
 def snapshot_dump(env, path):
-    """Dumps the database to PATH, and counts it, from one moment. The time is the database's own."""
+    """Dumps the database to PATH, and counts it and lists its photos, from one moment. The time is the
+    database's own."""
     with Snapshot(env) as snapshot:
         _run([tool("pg_dump"), "-Fc", "--no-password", "--lock-wait-timeout=60s", f"--snapshot={snapshot.name}",
               "-f", path], env)
         ask = snapshot.ask
         taken_at = ask("""SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');""")
         return {"taken_at": taken_at, "server_version": ask("SHOW server_version;").split()[0],
-                "tables": profile(ask), "facts": facts(ask, taken_at)}
+                "tables": profile(ask), "facts": facts(ask, taken_at), "photos": photos(ask)}
 
 
 def ident(name):
@@ -223,6 +224,18 @@ def facts(ask, at):
     if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", str(at)):
         raise ValueError(f"not a time: {at!r}")
     return json.loads(ask(FACTS_SQL.format(at=at)))
+
+
+# Photos whose bytes Memos keeps in the database (measured on 26.11.3: storage_type '', reference '', the bytes
+# in blob) are in the dump and have no file, so they are left out. Photos kept elsewhere (S3) stay: no copy of
+# them is in the backup.
+PHOTOS_SQL = """SELECT coalesce(json_agg(json_build_array(uid, reference) ORDER BY uid), '[]')
+  FROM attachment WHERE type LIKE 'image/%' AND blob IS NULL;"""
+
+
+def photos(ask):
+    """{attachment.uid: reference} of every photo that should have a file."""
+    return dict(json.loads(ask(PHOTOS_SQL)))
 
 
 def sha256(path):

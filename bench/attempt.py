@@ -6,11 +6,11 @@ import tarfile
 import time
 import zlib
 
-from common import pg, settings
+from common import pg, recipe, settings
 
 LABELS = {"restores": "The database restores", "counts": "Row counts match", "app_opens": "The app opens",
           "photo_files": "Photo files are there and undamaged", "photos_open": "Photos open in the app"}
-LATER = {"app_opens": 8, "photo_files": 4, "photos_open": 9}       # checks whose slice isn't built yet
+LATER = {"app_opens": 8, "photo_files": 4, "photos_open": 9}       # not built yet, except photo_files (4)
 
 
 def check(id, status, detail="", expected=None, actual=None):
@@ -22,35 +22,38 @@ def db_name(data_dir):
     return "restored_" + os.path.basename(data_dir)[len("restored-"):]
 
 
-def run(manifest):
-    """Restores the backup in BENCH_FILES into a new database and a new photo folder, then checks it."""
+def run(manifest, chosen=None):
+    """Restores the backup in BENCH_FILES into a new database and a new photo folder with the recipe CHOSEN (the
+    default if None), then checks it."""
     data_dir = os.path.join(settings.BENCH_HOME, "restored-" + secrets.token_hex(4))
-    db, timings = db_name(data_dir), {}
+    db, done = db_name(data_dir), {}
     dump = os.path.join(settings.BENCH_FILES, "memos.dump")
     usual = {"list_exit": _quick_look(dump)}         # only shown, never a check; outside the restore's time
     began = time.monotonic()
+    unpacked = None
     try:
         pg.create_db(db)
     except pg.PgError as e:                  # the bench makes the database: never the backup's fault
         why = bench_fault(str(e)) or "the database could not be made"
         restores = check("restores", "error", f"the bench failed ({why}): {e}")
     else:
+        restores = check_restores(None)
         try:
-            pg.restore(db, dump)
-            failed = None
-        except pg.PgError as e:
-            failed = e
-        restores = check_restores(failed)
-    timings["restore_db_s"] = round(time.monotonic() - began, 1)
+            recipe.run(chosen or recipe.DEFAULT, db, dump, os.path.join(settings.BENCH_FILES, "files.tar.gz"),
+                       data_dir, lambda step, seconds: done.update({step + "_s": round(seconds, 1)}))
+        except pg.PgError as e:              # only the restore step runs Postgres
+            restores = check_restores(e)
+        except (tarfile.TarError, EOFError, OSError, zlib.error) as e:
+            fault = bench_fault(str(e))
+            unpacked = check("photo_files", "error" if fault else "fail",
+                             fault or f"the photo archive could not be unpacked: {type(e).__name__}")
+    timings = {"restore_db_s": round(time.monotonic() - began, 1), **done}      # each step's own, once it ran
     if restores["status"] != "pass":
         # Nothing is counted from a failed restore. The first check that isn't a pass decides the verdict.
         later = [check(id, "not_checked", "not run, because the database did not restore") for id in LABELS]
         return {"state": "done", "step": "restore_db", "data_dir": data_dir, "checks": [restores] + later[1:],
                 "profile": None, "usual_check": usual, "arrived": _arrived(db), "timings": timings,
                 "log": restores["detail"]}
-    began = time.monotonic()
-    unpacked = _unpack(data_dir)
-    timings["unpack_files_s"] = round(time.monotonic() - began, 1)
     began = time.monotonic()
     ask = lambda sql: pg.psql(pg.env(db, "memos"), sql)
     try:
@@ -63,8 +66,11 @@ def run(manifest):
             profile["facts"] = pg.facts(ask, manifest["taken_at"])
         except pg.PgError:
             pass
+    if unpacked is None:
+        unpacked = recipe.check_files(db, data_dir, manifest["photos"]) if "photos" in manifest else \
+            check("photo_files", "not_checked", "this backup is older than the photo check")
     checks = [restores, counts]
-    checks += [unpacked if id == "photo_files" and unpacked else check(id, "not_checked", f"comes in slice {n}")
+    checks += [unpacked if id == "photo_files" else check(id, "not_checked", f"comes in slice {n}")
                for id, n in LATER.items()]
     timings["checks_s"] = round(time.monotonic() - began, 1)
     return {"state": "done", "step": "checks", "data_dir": data_dir, "checks": checks, "profile": profile,
@@ -85,20 +91,6 @@ def _arrived(db):
         return {"memo": int(pg.psql(pg.env(db, "memos"), "SELECT count(*) FROM memo;"))}
     except (pg.PgError, ValueError):
         return None
-
-
-def _unpack(data_dir):
-    """Unpacks the photos into the new folder. None if that worked, else a failed photo_files check: a photo
-    archive that can't be unpacked is never a pass, although the photo check itself comes in slice 4."""
-    os.makedirs(data_dir)
-    try:
-        with tarfile.open(os.path.join(settings.BENCH_FILES, "files.tar.gz")) as tar:
-            tar.extractall(data_dir, filter="data")          # refuses anything that would land outside it
-        return None
-    except (tarfile.TarError, EOFError, OSError, zlib.error) as e:
-        fault = bench_fault(str(e))
-        return check("photo_files", "error" if fault else "fail",
-                     fault or f"the photo archive could not be unpacked: {type(e).__name__}")
 
 
 def check_restores(error):

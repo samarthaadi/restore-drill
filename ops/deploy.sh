@@ -16,7 +16,7 @@ done
 [ -n "$py" ] || stop "Python 3.11 or later was not found"
 
 check() {                          # the public page and its JSON, signed out: nothing private may be in them
-  local url path out body word bad=0
+  local url path out body word name bad=0
   url=$(fly sprites url -o "$ORG" drill-agent 2> /dev/null | grep -Eo 'https?://[^[:space:]]+' | head -n 1) || true
   [ -n "$url" ] || stop "the public address of drill-agent could not be found"
   for path in / /api/state; do
@@ -30,8 +30,14 @@ check() {                          # the public page and its JSON, signed out: n
     done
     if grep -qiE '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}' <<< "$body"; then echo "FAILED  $path holds an email address"; bad=1; fi
   done
-  [ "$bad" = 0 ] || stop "the public page shows something it must not"
-  echo "check     / and /api/state, signed out: nothing private in them"
+  for name in owner restore; do    # both stay behind Fly's sign-in: a stranger gets 401, and nothing else will do
+    if [ "$name" = owner ]; then url=${DEPLOY_OWNER_URL:-https://owner--drill-agent--default--$ORG.sprites.app/}
+    else url=${DEPLOY_RESTORE_URL:-https://restore--demo-app--default--$ORG.sprites.app/health}; fi
+    out=$(curl -s -o /dev/null -m 30 -w '%{http_code}' -H 'Accept: application/json' "$url" 2> /dev/null) || out=000
+    if [ "$out" != 401 ]; then echo "FAILED  the $name address answered $out to a signed-out visitor, not 401"; bad=1; fi
+  done
+  [ "$bad" = 0 ] || stop "the public page shows something it must not, or a private one is open"
+  echo "check     / and /api/state, signed out: nothing private in them; owner and restore refuse a stranger"
 }
 
 refuse_near_run() {                # the schedules run at 02:00, 05:00 and 06:07 in config.json's zone
@@ -53,13 +59,15 @@ deploy_agent() {
   if [ -n "${MODEL_USD_IN:-}" ]; then agent common.settings set usd_in "$MODEL_USD_IN"; fi
   if [ -n "${MODEL_USD_OUT:-}" ]; then agent common.settings set usd_out "$MODEL_USD_OUT"; fi
   fly sprites services restart -o "$ORG" drill-agent http
-  echo "agent     code sent, config.json written, page restarted"
+  fly sprites services restart -o "$ORG" drill-agent owner
+  echo "agent     code sent, config.json written, both pages restarted"
 }
 
 deploy_app() {
   send demo-app common app ops
   fly sprites services restart -o "$ORG" demo-app http
-  echo "app       code sent, Memos restarted"
+  fly sprites services restart -o "$ORG" demo-app restore          # repairs a half-done swap as it starts
+  echo "app       code sent, Memos and the restore service restarted"
 }
 
 fingerprint() {                    # every file that may be sent, as it is now
@@ -85,7 +93,11 @@ zone=$(agent common.settings get timezone | tr -d '[:space:]') || stop "config.j
 refuse_near_run
 echo "lock      waiting until no drill runs on drill-agent"
 on drill-agent flock -w 3600 /home/sprite/rd-data/drill.lock true || stop "a drill still holds its lock. Nothing was sent"
-refuse_near_run                    # the wait may have run into a window
+if [ "$what" = all ] || [ "$what" = app ]; then     # a restart in a restore or a backup would cut it short
+  echo "lock      waiting until no backup or restore runs on demo-app"
+  on demo-app flock -w 3600 /home/sprite/rd-app.lock true || stop "a backup or a restore still holds the lock on demo-app. Nothing was sent"
+fi
+refuse_near_run                   # the wait may have run into a window
 [ "$(fingerprint)" = "$tested" ] || stop "files changed since the tests ran. Nothing was sent; run it again"
 case "$what" in
   all)   deploy_agent; deploy_app; update_bench; echo "bench     new clean copy saved and started" ;;

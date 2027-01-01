@@ -209,11 +209,11 @@ class Retry(Night):
     def test_no_result_once(self):
         original, tries = night.bench_client.attempt, []
 
-        def attempt():
+        def attempt(*args, **kwargs):
             tries.append(1)
             if len(tries) == 1:
                 raise night.bench_client.BenchError("no answer")
-            return original()
+            return original(*args, **kwargs)
         with mock.patch.object(night.bench_client, "attempt", attempt):
             self.drill()
         [run] = self.runs()
@@ -447,8 +447,8 @@ class Report(Night):
     def test_box_fails_at_the_end(self):
         original = night.bench_client.attempt
 
-        def attempt():
-            answer = original()
+        def attempt(*args, **kwargs):
+            answer = original(*args, **kwargs)
             self.box.outage = lambda: 500                          # Box goes down while the bench works
             return answer
         with mock.patch.object(night.bench_client, "attempt", attempt):
@@ -777,6 +777,79 @@ class BenchAnswers(unittest.TestCase):
             with self.subTest(change):
                 with self.assertRaises(night.bench_client.BenchError):
                     self.answer({"attempt_id": "a1"}, {**self.GOOD, **change})()
+
+
+class PhotoNight(Night):
+    """Slice 4: the bench checks the photo files with the recipe it is sent."""
+
+    def sent_recipes(self):
+        """Wraps bench_client.attempt; the list fills with the recipe of each attempt."""
+        real, sent = night.bench_client.attempt, []
+
+        def attempt(*args, **kwargs):
+            sent.append(kwargs.get("recipe", args[0] if args else None))
+            return real(*args, **kwargs)
+        patcher = mock.patch.object(night.bench_client, "attempt", attempt)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    def photo_files(self, run):
+        return [c for c in run["attempts"][-1]["checks"] if c["id"] == "photo_files"]
+
+    def test_the_photo_files_are_checked(self):
+        sent = self.sent_recipes()
+        self.send()
+        self.assertEqual(self.drill(), 0, self.lines)
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["reason"]), ("recoverable", "ok"), self.lines)
+        [photos] = self.photo_files(run)
+        self.assertEqual((photos["status"], photos["expected"], photos["actual"]), ("pass", 3, 3))
+        self.assertEqual(sent, [helpers.DEFAULT_RECIPE])               # no last proven one yet: the default
+        self.assertEqual(run["attempts"][-1]["recipe_origin"], "default")
+        view = web.public_view(run, self.now)
+        self.assertEqual((view["photos_expected"], view["photos_found"]), (3, 3))
+
+    def test_a_list_means_the_check_must_have_run(self):
+        from bench import attempt as bench_attempt
+        checks = [bench_attempt.check("restores", "pass"), bench_attempt.check("counts", "pass")]
+        checks += [bench_attempt.check(id, "not_checked") for id in ("app_opens", "photo_files", "photos_open")]
+        answer = {"state": "done", "checks": checks, "timings": {}, "usual_check": {"list_exit": 0},
+                  "profile": {"tables": self.manifest["tables"], "facts": self.manifest["facts"]}}
+        self.send()
+        with mock.patch.object(night.bench_client, "attempt", return_value=answer):
+            self.drill()
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["reason"]), ("not_tested", "check_missing"), self.lines)
+
+    def test_a_backup_from_before_the_photo_check(self):
+        del self.manifest["photos"]
+        self.send()
+        self.assertEqual(self.drill(), 0, self.lines)
+        [run] = self.runs()
+        self.assertEqual((run["verdict"], run["reason"]), ("recoverable", "ok"), self.lines)
+        self.assertEqual([c["status"] for c in self.photo_files(run)], ["not_checked"])
+        self.assertIsNone(web.public_view(run, self.now)["photos_found"])       # nothing is claimed about the photos
+
+
+class BenchRecipe(unittest.TestCase):
+    """Slice 4: bench_client.attempt sends the recipe it is given."""
+
+    def test_sent(self):
+        posted = []
+
+        class Handler(helpers.Quiet):
+            def do_POST(self):
+                posted.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send(202, b'{"attempt_id": "a1"}')
+
+            def do_GET(self):
+                self.send(200, json.dumps(BenchAnswers.GOOD).encode())
+        url = f"http://127.0.0.1:{helpers.serve(self, Handler).server_port}"
+        helpers.use(self, {"RD_BENCH_URL": url, "RD_POLL_S": "0.01", "RD_ATTEMPT_PATIENCE_S": "2"})
+        person = {**helpers.DEFAULT_RECIPE, "origin": "person"}
+        self.assertEqual(night.bench_client.attempt(person), BenchAnswers.GOOD)
+        self.assertEqual(posted, [{"recipe": person, "keep_open": False}])
 
 
 class DemoSeed(unittest.TestCase):

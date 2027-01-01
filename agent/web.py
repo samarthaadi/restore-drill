@@ -1,15 +1,22 @@
-"""The public page: python3 -m agent.web public 8080. It only reads, and changes nothing."""
+"""Both pages: python3 -m agent.web public 8080, which only reads and changes nothing, and
+python3 -m agent.web owner 8081, behind Fly's sign-in, which also has the Restore and drill buttons."""
 import argparse
+import hmac
 import html
 import json
 import math
 import os
 import re
+import secrets
+import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from agent import ledger, verdict
-from common import settings
+from common import box, recipe, settings
 
 PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "page.html")
 HEADLINE_KINDS = ("nightly", "second_chance", "manual")      # wipe checks and rehearsals are never the headline
@@ -86,8 +93,16 @@ def _view(run, now):
             "usual_checks": usual, "findings": [f for f in findings if verdict.finding(f)],
             "stages": [s for s in stages if s["seconds"] is not None],
             "notes_expected": count(expected.get("notes")), "notes_restored": count(restored.get("notes")),
-            "photos_expected": count(expected.get("photos")), "photos_opened": None,
+            "photos_expected": _photo_count(checks, "expected", count(expected.get("photos"))), "photos_opened": None,
+            "photos_found": _photo_count(checks, "actual", None),
             "report_saved": run.get("report_saved") if isinstance(run.get("report_saved"), bool) else None}
+
+
+def _photo_count(checks, key, otherwise):
+    """The photo_files check's own count KEY ("actual": how many came back whole; "expected": of how many), only
+    if it ran. The facts count photos kept in the database too, which have no file to check."""
+    found = [c.get(key) for c in checks if c["id"] == "photo_files" and c.get("status") in ("pass", "fail")]
+    return found[0] if found and type(found[0]) is int and found[0] >= 0 else otherwise
 
 
 def state():
@@ -101,7 +116,92 @@ def state():
     return {**view, **schedule}
 
 
+TOKEN = secrets.token_urlsafe(32)        # the owner page carries it; new each time the service starts
+OWNER = re.compile(r"\{\{owner\}\}(.*?)\{\{/owner\}\}", re.S)       # the owner's parts of the page
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STEP_NAMES = ("start", "download", "restore", "restore_db", "unpack_files", "checks", "swap")
+FAILED = "The restore failed."
+INTERRUPTED = "The restore was interrupted. If a swap had begun, it was undone."
+
+
+class Refused(Exception):
+    """Restore was not asked for. STATUS is the owner page's answer, and the message its fixed words."""
+
+    def __init__(self, status, words):
+        super().__init__(words)
+        self.status = status
+
+
+def _demo(method, path, body=None):
+    """(status, body) from the restore service on demo-app, or (None, b"") if it doesn't answer."""
+    request = urllib.request.Request(settings.RESTORE_URL + path, data=body, method=method,
+                                     headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=settings.HTTP_TIMEOUT_S) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code, e.read()
+    except OSError:
+        return None, b""
+
+
+def ask_restore(last_good, job_id):
+    """Asks demo-app to restore the backup of LAST_GOOD, the record just read from Box, with exactly its hashes,
+    recipe and counts, as the job JOB_ID. Wakes the service first. Refused if it was not started; status 504 if
+    it may have been."""
+    deadline = time.monotonic() + settings.WAKE_PATIENCE_S
+    while _demo("GET", "/health")[0] != 200:
+        if time.monotonic() > deadline:
+            raise Refused(502, "The restore service on the notes app did not answer. Nothing was sent.")
+        time.sleep(settings.POLL_S)
+    body = json.dumps({"backup_id": last_good["backup_id"], "dump_sha256": last_good["dump_sha256"],
+                       "files_sha256": last_good["files_sha256"], "recipe": last_good.get("recipe", recipe.DEFAULT),
+                       "expected": {"tables": last_good["tables"]}, "job_id": job_id}).encode()
+    status, _ = _demo("POST", "/restore", body)
+    if status is None:
+        raise Refused(504, "The notes app did not answer in time. The restore may have started.")
+    if status == 409:
+        raise Refused(409, "A restore or a backup is already running on the notes app.")
+    if status != 202:
+        raise Refused(502, "The restore service on the notes app did not answer.")
+
+
+def restore_progress(job_id):
+    """The job's progress, each part checked or made of fixed words. Parts that can't be read are None."""
+    status, body = _demo("GET", f"/restore/{job_id}")
+    if status == 404:                         # the service was restarted: its start repaired any half-done swap
+        return {"state": "unknown", "step": None, "steps": [], "error": INTERRUPTED, "live_untouched": False}
+    try:
+        answer = _dict(json.loads(body)) if status == 200 else {}
+    except ValueError:
+        answer = {}
+    steps = answer.get("steps") if isinstance(answer.get("steps"), list) else []
+    error = answer.get("error")
+    return {"state": answer.get("state") if answer.get("state") in ("running", "done", "error") else None,
+            "step": answer.get("step") if answer.get("step") in STEP_NAMES else None,
+            "steps": [{"name": s["name"], "seconds": _number(s.get("seconds"))} for s in steps
+                      if isinstance(s, dict) and s.get("name") in STEP_NAMES],
+            "error": None if error is None else error if error in recipe.ERRORS.values() else FAILED,
+            "live_untouched": answer.get("live_untouched") is True}
+
+
+def _restore(job_id):
+    """Asks for the restore JOB_ID, or Refused. It uses the record in Box, read now, never the page's copy."""
+    try:
+        record = ledger.last_good()
+        if record is None:
+            raise Refused(409, "No backup has been proven yet, so there is nothing to restore. Nothing was sent.")
+        ask_restore(record, job_id)
+    except ledger.LastGoodUnreadable:
+        raise Refused(409, "The last good record in Box can't be read. Nothing was sent.")
+    except box.BoxError:
+        raise Refused(503, "Box can't be reached right now. Nothing was sent.")
+
+
 def handler(mode):
+    job = {}                                  # the owner's last restore
+
     class Handler(BaseHTTPRequestHandler):
         timeout = settings.REQUEST_TIMEOUT_S
 
@@ -111,9 +211,14 @@ def handler(mode):
                 self._send(200, "ok\n")
             elif path == "/api/state":
                 self._send(200, json.dumps(state(), allow_nan=False), {"Content-Type": "application/json"})
+            elif path == "/api/restore" and mode == "owner":
+                shown = restore_progress(job["id"]) if "id" in job else {}
+                self._send(200, json.dumps(shown, allow_nan=False), {"Content-Type": "application/json"})
             elif path == "/":
                 with open(PAGE) as f:
                     page = f.read()
+                # The buttons and the token are only ever in the owner's page.
+                page = OWNER.sub(lambda m: m[1].replace("{{token}}", TOKEN) if mode == "owner" else "", page)
                 shown = state()                                       # the page also works without JavaScript
                 page = page.replace("{{headline}}", html.escape(shown["headline"]))
                 page = page.replace("{{planted_hidden}}", "" if shown.get("planted") else " hidden")
@@ -122,6 +227,39 @@ def handler(mode):
                 self._send(200, page, {"Content-Type": "text/html; charset=utf-8"})
             else:
                 self._send(404, "Not found.\n")
+
+        def do_POST(self):
+            if mode != "owner":
+                return self._refuse()
+            given = self.headers.get("X-Token", "").encode("utf-8", "replace")
+            if not hmac.compare_digest(given, TOKEN.encode()) or self.headers.get("Sec-Fetch-Site") != "same-origin":
+                return self._answer(403, {"error": "This request did not come from the owner page."})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            except ValueError:
+                body = None
+            if self.path == "/api/drill":
+                # Detached, so it outlives this request; the drill's own lock refuses a second one.
+                subprocess.Popen([sys.executable, "-m", "agent.night", "--kind", "manual"], cwd=ROOT,
+                                 start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+                return self._answer(202, {})
+            if self.path != "/api/restore":
+                return self._answer(404, {"error": "Not found."})
+            if not (isinstance(body, dict) and body.get("type_name") == "memos"):
+                return self._answer(400, {"error": "Type memos to restore."})
+            job_id = secrets.token_hex(8)
+            try:
+                _restore(job_id)
+            except Refused as e:
+                if e.status == 504:           # it may run: the page asks for its progress
+                    job["id"] = job_id
+                return self._answer(e.status, {"error": str(e)})
+            job["id"] = job_id
+            self._answer(202, {})
+
+        def _answer(self, status, answer):
+            self._send(status, json.dumps(answer), {"Content-Type": "application/json"})
 
         def __getattr__(self, name):
             # Every method but GET, also ones nobody has heard of (the default answer would be 501).
@@ -152,7 +290,7 @@ def serve(mode, port):
 
 def main(argv):
     parser = argparse.ArgumentParser(prog="agent.web")
-    parser.add_argument("mode", choices=["public"])          # the owner page comes in slice 4
+    parser.add_argument("mode", choices=["public", "owner"])
     parser.add_argument("port", type=int)
     args = parser.parse_args(argv)
     serve(args.mode, args.port)

@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import gc
@@ -229,6 +230,81 @@ class Make(unittest.TestCase):
         self.assertEqual(manifest["dump"]["sha256"], pg.sha256(os.path.join(self.work, "memos.dump")))
 
 
+class Photos(unittest.TestCase):
+    """Slice 4: the manifest lists every photo, read from the live folder, whatever path the database holds."""
+
+    def setUp(self):
+        self.db, self.data = helpers.memos_db(self)
+        helpers.sql("UPDATE attachment SET reference = '/home/sprite/memos-data/assets/' || "
+                    "substring(reference from '[^/]+$')", self.db)            # as on demo-app, not this folder
+        helpers.use(self, {"RD_MEMOS_DATA": self.data, "RD_MEMOS": os.environ["RD_TEST_MEMOS"]})
+        self.work = helpers.workdir(self)
+
+    def test_every_photo(self):
+        manifest = backup.make(self.work, self.db)
+        rows = helpers.sql("SELECT uid, substring(reference from '[^/]+$') FROM attachment WHERE type LIKE 'image/%'",
+                           self.db).split()
+        files = {}
+        for row in rows:
+            uid, name = row.split("|")
+            with open(os.path.join(self.data, "assets", name), "rb") as f:
+                data = f.read()
+            files[uid] = {"id": uid, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        self.assertEqual(len(files), 3)
+        self.assertEqual(sorted(manifest["photos"], key=lambda p: p["id"]), [files[u] for u in sorted(files)])
+        self.assertEqual(len(manifest["photos"]), manifest["facts"]["photos"])
+        self.assertNotIn(self.data, json.dumps(manifest))
+        self.assertNotIn("/home/sprite/memos-data", json.dumps(manifest))   # the path would give the photo fault away
+
+    def test_no_photos(self):
+        helpers.sql("DELETE FROM attachment", self.db)
+        self.assertEqual(backup.make(self.work, self.db)["photos"], [])
+
+    def test_a_file_missing_from_the_live_folder(self):
+        # never left out and never a pass: listed without size or hash, so the photo check counts it as missing
+        folder = os.path.join(self.data, "assets")
+        gone = sorted(os.listdir(folder))[0]
+        os.unlink(os.path.join(folder, gone))
+        manifest = backup.make(self.work, self.db)
+        [uid] = helpers.sql(f"SELECT uid FROM attachment WHERE reference LIKE '%/{gone}'", self.db).split()
+        self.assertEqual(len(manifest["photos"]), 3)
+        self.assertIn({"id": uid, "bytes": None, "sha256": None}, manifest["photos"])
+
+    def add_photo(self, uid, storage, reference, blob="NULL"):
+        helpers.sql("INSERT INTO attachment (uid, creator_id, filename, blob, type, size, storage_type, reference) "
+                    f"VALUES ('{uid}', 1, 'x.png', {blob}, 'image/png', 4, '{storage}', '{reference}')", self.db)
+
+    def test_a_photo_kept_in_the_database(self):
+        # Memos 26.11.3 with storage "Database" keeps storage_type '' and reference '', and the bytes in blob,
+        # so they are in the dump: there is no file to list
+        self.add_photo("keptInTheDatabase", "", "", blob="'\\x89504e47'::bytea")
+        manifest = backup.make(self.work, self.db)
+        self.assertNotIn("keptInTheDatabase", [p["id"] for p in manifest["photos"]])
+        self.assertEqual(len(manifest["photos"]), 3)
+
+    def test_a_photo_kept_elsewhere(self):
+        # kept in S3: no copy in the backup at all, so it is listed, and counted as missing
+        self.add_photo("keptInS3", "S3", "bucket/assets/x.png")
+        manifest = backup.make(self.work, self.db)
+        self.assertIn({"id": "keptInS3", "bytes": None, "sha256": None}, manifest["photos"])
+
+    def test_a_photo_added_during_the_backup(self):
+        # the list comes from the dump's own moment, not from the live database after it
+        real = pg._run
+
+        def run(command, env, stdin=None):
+            done = real(command, env, stdin)
+            if os.path.basename(command[0]) == "pg_dump":
+                self.add_photo("addedDuringTheBackup", "LOCAL", "/home/sprite/memos-data/assets/late.png")
+            return done
+        with mock.patch.object(pg, "_run", run):
+            manifest = backup.make(self.work, self.db)
+        self.assertEqual(helpers.sql("SELECT count(*) FROM attachment WHERE uid = 'addedDuringTheBackup'",
+                                     self.db).strip(), "1")
+        self.assertNotIn("addedDuringTheBackup", [p["id"] for p in manifest["photos"]])
+        self.assertEqual(len(manifest["photos"]), 3)
+
+
 class Scrub(unittest.TestCase):
     def test_scrub(self):
         text = ("pg_restore: error: COPY failed for table \"memo\": ERROR:  duplicate key value violates unique "
@@ -390,7 +466,8 @@ class Main(unittest.TestCase):
         self.box = helpers.SmallBox(self)
         self.dir = helpers.workdir(self)
         helpers.use(self, {"RD_MEMOS_DATA": self.data, "RD_MEMOS": os.environ["RD_TEST_MEMOS"], "RD_MEMOS_DB": self.db,
-                           "RD_BOX_PATIENCE_S": "0.3", "RD_BOX_FIRST_WAIT_S": "0.01", "RD_BOX_LONGEST_WAIT_S": "0.05"})
+                           "RD_BOX_PATIENCE_S": "0.3", "RD_BOX_FIRST_WAIT_S": "0.01", "RD_BOX_LONGEST_WAIT_S": "0.05",
+                           "RD_APP_LOCK": os.path.join(self.dir, "app.lock")})                  # slice 4
         patcher = mock.patch.object(settings, "SPRITE_ENV", helpers.sprite_env(self.dir))
         patcher.start()
         self.addCleanup(patcher.stop)

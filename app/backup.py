@@ -1,11 +1,12 @@
 """The 02:00 backup on demo-app: python3 -m app.backup. Dump and counts from one moment, photos, then Box."""
+import fcntl
 import json
 import os
 import sys
 import tarfile
 import tempfile
 
-from common import box, memos, pg, settings
+from common import box, memos, pg, recipe, settings
 
 DUMP, FILES = "memos.dump", "files.tar.gz"
 
@@ -14,9 +15,13 @@ def make(workdir, db="memos", tamper=None):
     """Builds memos.dump and files.tar.gz in WORKDIR and gives the manifest. TAMPER is called on the dump
     before it is hashed (only ops/demo.py passes it, to plant a fault)."""
     dump = os.path.join(workdir, DUMP)
+    if os.path.exists(swap_record()):
+        raise ValueError("a restore's swap was cut short and is not repaired yet, so the live app may be half "
+                         "swapped. Nothing was uploaded; restart the restore service to repair it")
     taken = pg.snapshot_dump(pg.env(db, "memos"), dump)
     if tamper:
         tamper(dump)
+    photos = recipe.photo_list(taken["photos"], memos.data_dir())     # the live folder, never the stored paths
     files = os.path.join(workdir, FILES)
     assets = os.path.join(memos.data_dir(), "assets")
     with tarfile.open(files, "w:gz") as tar:          # only assets/: with the thumbnails, missing photos still show
@@ -24,7 +29,8 @@ def make(workdir, db="memos", tamper=None):
             tar.add(assets, arcname="assets")
     return {"format": 1, "backup_id": taken["taken_at"].replace(":", ""), "taken_at": taken["taken_at"],
             "app": "memos", "app_version": memos.version(), "server_version": taken["server_version"],
-            "dump": _file(dump), "files": _file(files), "tables": taken["tables"], "facts": taken["facts"]}
+            "dump": _file(dump), "files": _file(files), "tables": taken["tables"], "facts": taken["facts"],
+            "photos": photos}
 
 
 def _file(path):
@@ -50,8 +56,26 @@ def send(workdir, manifest, note=None):
         box.upload(folder, name, content)
 
 
+def swap_record():
+    """As long as this file exists, a restore's swap may be half done (app/restore_service.py)."""
+    return os.path.join(settings.MEMOS_DATA, ".restore", "swap.json")
+
+
+def lock(wait=True):
+    """The lock on demo-app that a backup and a restore share: a restore ends every session of the live database,
+    a running pg_dump's too. A system lock, so a killed holder never blocks the next one. The open file holds it;
+    closing it lets go. BlockingIOError if WAIT is false and it is held."""
+    f = open(settings.APP_LOCK, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BaseException:
+        f.close()
+        raise
+    return f
+
+
 def main(argv):
-    with settings.Awake(), tempfile.TemporaryDirectory() as work:
+    with lock(), settings.Awake(), tempfile.TemporaryDirectory() as work:
         try:
             manifest = make(work, settings.MEMOS_DB)
             print(f"dump {manifest['dump']['bytes']} bytes, files {manifest['files']['bytes']} bytes, "

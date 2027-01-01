@@ -12,7 +12,7 @@ import tempfile
 import time
 
 from agent import bench_client, ledger, verdict
-from common import box, settings
+from common import box, recipe, settings
 
 HEADLINE_KINDS = ("nightly", "second_chance", "manual")      # the kinds that may be the headline
 DISPLAY = [{"id": "arrived", "label": "The backup arrived", "status": "pass", "detail": "", "expected": None,
@@ -29,7 +29,7 @@ ON_THE_BENCH = ("restore_failed", "counts_differ", "app_did_not_open", "photo_fi
 def drill(run, pretend=None):
     """Fills RUN as the drill goes. The verdict is set only once it is final, so a drill that stops halfway stays
     Not tested, and a missing result is never a pass. Gives (the manifest of a backup that passed tonight and is
-    to become the last proven one, or None; the lines about the older backups)."""
+    to become the last proven one, with the recipe it passed with, or None; the lines about the older backups)."""
     night = {"interrupted": False, "box": None, "last_proven": None, "arrival": None, "download": None,
              "bench": None, "checks": [], "photo_list": False, "last_proven_fails_too": False,
              "replay_unfinished": False}
@@ -103,7 +103,13 @@ def drill(run, pretend=None):
     if proven and proven["backup_id"] == passed["backup_id"]:
         run["last_proven"]["tried_tonight"] = True
         return None, walked
-    return passed, walked           # the walk gets past the last proven one only if it is gone or damaged
+    # the walk gets past the last proven one only if it is gone or damaged
+    return {**passed, "recipe": _recipe(proven)}, walked
+
+
+def _recipe(proven):
+    """The recipe every attempt uses: the last proven backup's, or the default."""
+    return proven.get("recipe", recipe.DEFAULT) if proven else recipe.DEFAULT
 
 
 def _recover_seconds(attempt):
@@ -165,10 +171,12 @@ def _try(run, backup, night, proven, pretend):
                 run["last_proven"] = {"unusable": True}
             return decided, manifest, []
         print("download  3 files, SHA-1 and SHA-256 match")
+        night["photo_list"] = "photos" in manifest         # then the photo check must have run
         if run["stage"] == "download":
             run["stage"] = "bench"
         for _ in range(2):
-            night["bench"], night["checks"], findings = try_backup(run, backup, manifest, work, pretend, compare)
+            night["bench"], night["checks"], findings = try_backup(run, backup, manifest, work, pretend, compare,
+                                                                   _recipe(proven))
             decided = verdict.decide(night)
             if decided[1] not in RETRY:
                 break
@@ -275,10 +283,10 @@ def _counts(tables):
             and all(isinstance(t, dict) and type(t.get("rows")) is int and t["rows"] >= 0 for t in tables.values()))
 
 
-def try_backup(run, backup, manifest, work, pretend=None, proven=None):
-    """One try on a freshly wiped bench: (bench outcome, checks, findings). PROVEN is the last proven record to
-    compare with, or None if there is none to compare with."""
-    attempt = {"backup_id": backup.backup_id, "recipe_origin": "default", "wipe": None, "isolation": None,
+def try_backup(run, backup, manifest, work, pretend=None, proven=None, chosen=recipe.DEFAULT):
+    """One try on a freshly wiped bench with the recipe CHOSEN: (bench outcome, checks, findings). PROVEN is the
+    last proven record to compare with, or None if there is none to compare with."""
+    attempt = {"backup_id": backup.backup_id, "recipe_origin": chosen["origin"], "wipe": None, "isolation": None,
                "checks": [], "timings": {}, "usual_check": None}
     run["attempts"].append(attempt)
     checkpoint = settings.load_config().get("clean_checkpoint")
@@ -290,14 +298,14 @@ def try_backup(run, backup, manifest, work, pretend=None, proven=None):
         return {"wipe_not_proven": "wipe_not_proven", "bench_not_isolated": "not_isolated"}[problem], [], []
     try:
         bench_client.send_files(work, manifest)
-        answer = bench_client.attempt()
+        answer = bench_client.attempt(chosen)
     except bench_client.BenchError as e:
         print(f"restore   no result: {e}")
         return "ok", [], []                        # the wipe was proven; the checks are missing
     checks = answer.get("checks") if isinstance(answer.get("checks"), list) else []
     profile = answer.get("profile") if isinstance(answer.get("profile"), dict) else {}
     statuses = {c.get("id"): c for c in checks if isinstance(c, dict)}
-    restores, counts = statuses.get("restores", {}), statuses.get("counts", {})
+    restores, counts, photos = (statuses.get(k, {}) for k in ("restores", "counts", "photo_files"))
     looks, findings = _looks_like(proven, profile, restores, counts)
     attempt["checks"] = DISPLAY + checks + [looks]
     attempt["timings"] = {k: v for k, v in (answer.get("timings") or {}).items() if type(v) in (int, float)}
@@ -311,7 +319,7 @@ def try_backup(run, backup, manifest, work, pretend=None, proven=None):
         attempt["facts"] = {"expected": {**manifest["facts"], "notes": manifest["tables"].get("memo", {}).get("rows")},
                             "restored": {"notes": memo}}
     print(f"restore   {'ok' if restores.get('status') == 'pass' else restores.get('status')}"
-          f"    counts  {counts.get('detail') or counts.get('status')}    photos  not checked")
+          f"    counts  {counts.get('detail') or counts.get('status')}    photos  {photos.get('status')}")
     return "ok", attempt["checks"], findings
 
 

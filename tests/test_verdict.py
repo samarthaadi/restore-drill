@@ -172,6 +172,23 @@ class Missing(unittest.TestCase):
         self.assertEqual(verdict.decide(n), ("not_tested", "interrupted"))
 
 
+class PhotoFilesBuilt(unittest.TestCase):
+    """Slice 4: photo_files is a real check once the backup has a photo list."""
+
+    def test_built(self):
+        self.assertIn("photo_files", verdict.BUILT)
+        self.assertNotIn("photos_open", verdict.BUILT)                  # slice 9
+
+    def test_with_a_list(self):
+        self.assertEqual(verdict.decide(night(photo_list=True)), ("not_tested", "check_missing"))
+        self.assertEqual(verdict.decide(night({"photo_files": "pass"}, photo_list=True)), ("recoverable", "ok"))
+        self.assertEqual(verdict.decide(night({"photo_files": "fail"}, photo_list=True)), ("broken", "photo_files_missing"))
+        self.assertEqual(verdict.decide(night({"photo_files": None}, photo_list=True)), ("not_tested", "check_missing"))
+
+    def test_an_older_backup_without_a_list(self):
+        self.assertEqual(verdict.decide(night()), ("recoverable", "ok"))
+
+
 def utc(*args):
     return dt.datetime(*args, tzinfo=dt.timezone.utc)
 
@@ -350,7 +367,9 @@ def faulty(n, statuses):
         return True
     if n["arrival"] != "finished" or n["download"] != "ok" or n["bench"] != "ok":
         return True
-    allowed = {"app_opens", "photo_files", "photos_open"}              # not built yet
+    allowed = {"app_opens", "photos_open"}                             # not built yet
+    if not n["photo_list"]:                                            # a backup older than the photo check
+        allowed.add("photo_files")
     if n["last_proven"] == "none":                                     # nothing to compare with yet
         allowed.add("looks_like_last_proven")
     return any(s != "pass" and not (s == "not_checked" and c in allowed) for c, s in statuses.items())

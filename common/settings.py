@@ -38,6 +38,9 @@ MEMOS_PORT = int(_get("MEMOS_PORT", "8080"))
 MEMOS_URL = _get("MEMOS_URL", "http://127.0.0.1:8080")       # the live app, from demo-app itself
 MEMOS_PATIENCE_S = float(_get("MEMOS_PATIENCE_S", "120"))    # while Memos answers 429
 OWNER_PASSWORD = _get("OWNER_PASSWORD", "/home/sprite/owner-password")   # only with seed --create-owner
+MEMOS_STOP_S = float(_get("MEMOS_STOP_S", "20"))        # a stopped service gets TERM, then up to 10 s before a kill
+APP_LOCK = _get("APP_LOCK", "/home/sprite/rd-app.lock")      # on demo-app: a backup and a restore never overlap
+RESTORE_PORT = int(_get("RESTORE_PORT", "8090"))
 GATEWAY_URL = _get("GATEWAY_URL", "http://sprite.internal/v1/gateway/list")
 INTERNET_TARGETS = _get("INTERNET_TARGETS", "https://example.com https://1.1.1.1").split()
 COMMAND_TIMEOUT_S = float(_get("COMMAND_TIMEOUT_S", "3"))   # for each question /health asks
@@ -45,6 +48,7 @@ COMMAND_TIMEOUT_S = float(_get("COMMAND_TIMEOUT_S", "3"))   # for each question 
 # The agent's side of the wipe, and its pages
 BENCH_URL = _get("BENCH_URL", "http://bench--drill-bench.sprite.internal")
 BENCH_SPRITE = _get("BENCH_SPRITE", "drill-bench")
+RESTORE_URL = _get("RESTORE_URL", "http://restore--demo-app.sprite.internal")
 HTTP_TIMEOUT_S = float(_get("HTTP_TIMEOUT_S", "10"))       # each try; one call to a waking bench once hung 30 s
 POLL_S = float(_get("POLL_S", "2"))
 WAKE_PATIENCE_S = float(_get("WAKE_PATIENCE_S", "60"))

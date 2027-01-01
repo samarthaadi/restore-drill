@@ -266,6 +266,29 @@ class Record(unittest.TestCase):
             ledger.last_good()
 
 
+class RecordRecipe(unittest.TestCase):
+    """Slice 4: a record's recipe is what Restore and the bench will run, so one that isn't allowed is unreadable."""
+
+    setUp, put = Record.setUp, Record.put
+
+    def test_allowed(self):
+        for recipe in (helpers.DEFAULT_RECIPE, {**helpers.DEFAULT_RECIPE, "origin": "person"}):
+            self.put("2026-12-31T050002Z.json", {**Record.GOOD, "recipe": recipe})
+            self.assertEqual(ledger.last_good()["recipe"], recipe)
+            for i in list(self.box.files):
+                del self.box.files[i]
+
+    def test_refused_is_unreadable(self):
+        for recipe in (None, "default", {**helpers.DEFAULT_RECIPE, "steps": [{"type": "shell"}]},
+                       {**helpers.DEFAULT_RECIPE, "steps": [{"type": "unpack_files"}, {"type": "restore_db"}]}):
+            with self.subTest(recipe):
+                self.put("2026-12-31T050002Z.json", {**Record.GOOD, "recipe": recipe})
+                with self.assertRaises(ledger.LastGoodUnreadable):
+                    ledger.last_good()
+                for i in list(self.box.files):
+                    del self.box.files[i]
+
+
 class RecordInADrill(test_walk_back.Nights):
     def test_unreadable(self):
         self.prove(self.add(0))

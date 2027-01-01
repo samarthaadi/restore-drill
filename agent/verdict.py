@@ -22,7 +22,7 @@ from common import settings
 
 CHECK_ORDER = ("restores", "counts", "app_opens", "photo_files", "photos_open", "looks_like_last_proven")
 # Checks whose slice is built. not_checked is allowed for the others
-BUILT = {"restores", "counts", "looks_like_last_proven"}
+BUILT = {"restores", "counts", "photo_files", "looks_like_last_proven"}
 PHOTO_CHECKS = {"photo_files", "photos_open"}
 STAGES = {"box": ("ok", "unavailable", "signin"), "last_proven": ("found", "none", "unreadable"),
           "arrival": ("finished", "unfinished", "none"),

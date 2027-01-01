@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import tarfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -117,7 +118,7 @@ class WalkBack(Nights):
         self.assertEqual(record, {"format": 1, "backup_id": good["backup_id"], "taken_at": good["taken_at"],
                                   "run_id": run["run_id"], "dump_sha256": good["dump"]["sha256"],
                                   "files_sha256": good["files"]["sha256"], "tables": good["tables"],
-                                  "facts": good["facts"], "photos": "not_checked"})
+                                  "facts": good["facts"], "photos": "pass", "recipe": helpers.DEFAULT_RECIPE})   # slice 4
 
     def test_the_page_shows_the_newest_backup_not_the_older_one(self):
         good, _ = self.add(1), self.add(0, cut=True)
@@ -333,9 +334,9 @@ class WalkBack(Nights):
         self.add(1), self.add(0, cut=True)
         original = night.bench_client.attempt
 
-        def attempt():
+        def attempt(*args, **kwargs):
             self.box.outage = lambda: 500
-            return original()
+            return original(*args, **kwargs)
         with mock.patch.object(night.bench_client, "attempt", attempt):
             run = self.drilled()
         self.assert_verdict(run, "broken", "restore_failed")
@@ -492,14 +493,84 @@ class Planted(Nights):
         def backups():
             return [b._replace(files=Files(b.files)) for b in real_backups()]
 
-        def attempt():
+        def attempt(*args, **kwargs):
             looked.append("bench")
-            return real_attempt()
+            return real_attempt(*args, **kwargs)
         with mock.patch.object(night.box, "backups", backups), mock.patch.object(night.bench_client, "attempt", attempt):
             run = self.drilled()
         self.assertEqual(looked[0], "bench", looked)
         self.assertIn("note", looked)
         self.assertTrue(run["planted"])
+
+
+class PhotosAndRecipe(Nights):
+    """Slice 4: a missing photo is Broken and walks back; the recipe comes from the last proven record."""
+
+    def without_a_photo(self, days):
+        """A backup whose archive lacks one photo, hashed after, so only the photo check can tell."""
+        work = helpers.workdir(self)
+        shutil.copy(os.path.join(self.work, "memos.dump"), work)
+        folder = os.path.join(helpers.workdir(self), "assets")
+        shutil.copytree(os.path.join(settings.MEMOS_DATA, "assets"), folder)
+        os.unlink(os.path.join(folder, sorted(os.listdir(folder))[0]))
+        files = os.path.join(work, "files.tar.gz")
+        with tarfile.open(files, "w:gz") as tar:
+            tar.add(folder, arcname="assets")
+        manifest = {**self.manifest, "files": {"name": "files.tar.gz", "bytes": os.path.getsize(files),
+                                               "sha256": pg.sha256(files)}}
+        return self.add(days, source=(work, manifest))
+
+    def sent_recipes(self):
+        real, sent = night.bench_client.attempt, []
+
+        def attempt(*args, **kwargs):
+            sent.append(kwargs.get("recipe", args[0] if args else None))
+            return real(*args, **kwargs)
+        patcher = mock.patch.object(night.bench_client, "attempt", attempt)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    def test_a_photo_missing_is_broken_and_walks_back(self):
+        good, bad = self.add(1), self.without_a_photo(0)
+        run = self.drilled()
+        self.assert_verdict(run, "broken", "photo_files_missing")
+        self.assertEqual(self.tried(run), [bad["backup_id"], good["backup_id"]])
+        self.assertEqual(run["walk_back"]["result"], "found")
+        self.assertEqual(run["headline"], "Broken. Photo files are missing or damaged. The newest one that works is "
+                                          f"from {day(good['backup_id'])}.")
+        view = web.public_view(run, self.now)
+        self.assertEqual((view["photos_expected"], view["photos_found"]), (3, 2))     # how many are there
+        self.assertEqual(json.loads(list(self.last_good().values())[0])["backup_id"], good["backup_id"])
+
+    def test_the_recipe_of_the_last_proven_one(self):
+        known = self.add(1)
+        record = self.prove(known)
+        person = {**helpers.DEFAULT_RECIPE, "origin": "person"}
+        parent = self.box.folder_named("restore-drill", "last-good")
+        self.box.add_file("2026-12-02T050002Z.json", parent, json.dumps({**record, "recipe": person}).encode())
+        self.add(0)
+        sent = self.sent_recipes()
+        run = self.drilled()
+        self.assert_verdict(run, "recoverable", "ok")
+        self.assertEqual(sent, [person])
+        self.assertEqual(run["attempts"][-1]["recipe_origin"], "person")
+        self.assertEqual(ledger.last_good()["recipe"], person)          # the new record keeps what worked
+
+    def test_a_record_without_a_recipe_means_the_default(self):
+        self.prove(self.add(1))                                  # a record from before slice 4
+        self.add(0)
+        sent = self.sent_recipes()
+        self.drilled()
+        self.assertEqual(sent, [helpers.DEFAULT_RECIPE])
+        self.assertEqual(ledger.last_good()["recipe"], helpers.DEFAULT_RECIPE)
+
+    def test_a_backup_from_before_the_photo_check(self):
+        old = {k: v for k, v in self.manifest.items() if k != "photos"}
+        self.add(0, source=(self.work, old))
+        run = self.drilled()
+        self.assert_verdict(run, "recoverable", "ok")
+        self.assertEqual(ledger.last_good()["photos"], "not_checked")     # the page must not claim the photos
 
 
 class CutOff(unittest.TestCase):
@@ -509,7 +580,8 @@ class CutOff(unittest.TestCase):
         self.box = helpers.SmallBox(self)
         self.db, data = helpers.memos_db(self)
         helpers.use(self, {"RD_MEMOS_DB": self.db, "RD_MEMOS_DATA": data, "RD_MEMOS": os.environ["RD_TEST_MEMOS"],
-                           "RD_SPRITE_ENV": "true", "RD_BOX_PATIENCE_S": "1"})
+                           "RD_SPRITE_ENV": "true", "RD_BOX_PATIENCE_S": "1",
+                           "RD_APP_LOCK": os.path.join(helpers.workdir(self), "app.lock")})      # slice 4
         self.databases = helpers.sql("SELECT datname FROM pg_database ORDER BY 1")
 
     def cut_off(self):
@@ -576,7 +648,8 @@ class WholeStory(Nights):
         self.prove(good)
         db, data = helpers.memos_db(self)
         helpers.sql(MORE_NOTES, db)
-        helpers.use(self, {"RD_MEMOS_DB": db, "RD_MEMOS_DATA": data})
+        helpers.use(self, {"RD_MEMOS_DB": db, "RD_MEMOS_DATA": data,
+                           "RD_APP_LOCK": os.path.join(helpers.workdir(self), "app.lock")})      # slice 4
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(demo.main(["cut_off"]), 0, out.getvalue())
         helpers.sql(f"DROP DATABASE {db} WITH (FORCE)")

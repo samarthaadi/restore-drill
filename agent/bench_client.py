@@ -12,6 +12,7 @@ import urllib.request
 
 from agent import ledger
 from common import settings
+from common.recipe import DEFAULT as DEFAULT_RECIPE
 
 
 class WipeNotProven(Exception):
@@ -204,9 +205,10 @@ def readable(answer):
                                      and isinstance(profile.get("facts"), (dict, type(None))))))
 
 
-def attempt():
-    """Starts an attempt and waits for its answer."""
-    status, body = _ask("POST", "/attempts", b"{}", {"Content-Type": "application/json"})
+def attempt(recipe=None, keep_open=False):
+    """Starts an attempt with RECIPE (the default if None) and waits for its answer."""
+    body = json.dumps({"recipe": recipe or DEFAULT_RECIPE, "keep_open": keep_open}).encode()
+    status, body = _ask("POST", "/attempts", body, {"Content-Type": "application/json"})
     if status != 202:
         raise BenchError(f"the attempt could not start: {status}")
     try:

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Restore Drill</title>
+{{owner}}<meta name="token" content="{{token}}">{{/owner}}
 <style>
   :root { color-scheme: light dark; --ok: #1a7f37; --bad: #c62828; --dim: #6b7280; }
   body { font: 17px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
@@ -23,6 +24,8 @@
   ul.findings { list-style: disc; padding-left: 1.2rem; }
   ul.findings li { display: list-item; border: 0; padding: .1rem 0; }
   [hidden] { display: none; }
+  .act { border: 1px solid rgba(127, 127, 127, .4); border-radius: .4rem; padding: .5rem 1rem 1rem; margin: 1.5rem 0; }
+  .act input { font: inherit; width: 8rem; }
 </style>
 </head>
 <body>
@@ -43,12 +46,25 @@
 <p class="sub" id="newest" hidden></p>
 <ul class="findings" id="findings"></ul>
 <ul id="checks"></ul>
+<p id="photos" hidden></p>
 <p class="small" id="stages"></p>
 <p class="small" id="when"></p>
 <p class="small" id="report"{{report_hidden}}>Report not saved yet.</p>
 <p class="small" id="next"></p>
 <h2 id="nights-title" hidden>Nights</h2>
 <ul id="nights"></ul>
+{{owner}}<section class="act">
+  <h2>Restore the notes app</h2>
+  <p class="small">This replaces the live notes app with the last good backup. Notes written since then are lost.
+    What is replaced is kept until the next restore succeeds.</p>
+  <label>Type <strong>memos</strong> to confirm: <input id="type-name" autocomplete="off"></label>
+  <button id="restore-button" type="button">Restore</button>
+  <p id="restore-said"></p>
+  <ul id="restore-steps"></ul>
+  <h2>Run a drill now</h2>
+  <button id="drill-button" type="button">Run a drill</button>
+  <p id="drill-said"></p>
+</section>{{/owner}}
 <p class="small">Every night this restores the newest backup of a notes app on a wiped computer with no internet,
   checks it, and says whether the data could be recovered.</p>
 <script>
@@ -110,6 +126,10 @@
       li.append(label, status);
       list.append(li);
     }
+    const photos = typeof s.photos_found === "number" && typeof s.photos_expected === "number";
+    $("photos").hidden = !photos;
+    $("photos").textContent = photos ?
+      `${s.photos_found} of ${s.photos_expected} photo files are in the backup and undamaged. Not opened in the app.` : "";
     $("stages").textContent = (s.stages || []).map((t) => `${t.name} ${t.seconds.toFixed(1)} s`).join(" · ");
     $("when").textContent = s.finished_at ? `Checked ${s.finished_at.replace("T", " ").replace("Z", " UTC")}.` : "";
     $("overdue").hidden = !s.overdue;
@@ -139,5 +159,55 @@
   refresh();
   setInterval(refresh, 5000);
 </script>
+{{owner}}<script>
+  const TOKEN = document.querySelector('meta[name="token"]').content;
+  const STATES = {running: "Restoring…", done: "Restored. Reload the notes app.", error: "The restore stopped.",
+                  unknown: ""};          // its words come as the error
+  const SILENT = "The restore service on the notes app does not answer. Still asking.";
+
+  async function ask(path, body) {       // [status, the error's words or ""]
+    try {
+      const answer = await fetch(path, {method: "POST", body: JSON.stringify(body),
+                                        headers: {"Content-Type": "application/json", "X-Token": TOKEN}});
+      const said = await answer.json().catch(() => ({}));
+      return [answer.status, answer.ok ? "" : said.error || "That did not work."];
+    } catch (e) { return [0, "The page could not be reached."]; }
+  }
+
+  async function progress() {
+    let p;
+    try { p = await (await fetch("/api/restore", {cache: "no-store"})).json(); }
+    catch (e) { setTimeout(progress, 2000); return; }            // a short break doesn't end the restore
+    if (!("state" in p)) return;                                   // {}: nothing asked yet
+    if (!p.state) {                                                // asked, but no answer: keep asking
+      $("restore-said").textContent = SILENT;
+      setTimeout(progress, 2000);
+      return;
+    }
+    const words = [STATES[p.state], p.error || ""];
+    if (p.state === "error") words.push(p.live_untouched ? "The live app was not touched." : "");
+    $("restore-said").textContent = words.filter(Boolean).join(" ");
+    const steps = $("restore-steps");
+    steps.replaceChildren();
+    for (const s of p.steps || []) {
+      const li = document.createElement("li");
+      li.textContent = `${s.name} ${typeof s.seconds === "number" ? s.seconds.toFixed(1) + " s" : ""}`;
+      steps.append(li);
+    }
+    if (p.state === "running") setTimeout(progress, 2000);
+  }
+
+  $("restore-button").onclick = async () => {
+    const [status, error] = await ask("/api/restore", {type_name: $("type-name").value});
+    $("restore-said").textContent = error;
+    if (!error) progress();
+    if (status === 504) setTimeout(progress, 4000);               // it may have started: its words first
+  };
+  $("drill-button").onclick = async () => {
+    $("drill-said").textContent = (await ask("/api/drill", {}))[1] ||
+      "A drill has started. The result shows above in a minute.";
+  };
+  progress();
+</script>{{/owner}}
 </body>
 </html>

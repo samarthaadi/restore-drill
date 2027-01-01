@@ -6,7 +6,7 @@ import os
 import re
 
 from agent import verdict
-from common import box, settings
+from common import box, recipe, settings
 
 KINDS = ("wipe_check", "nightly", "second_chance", "manual", "rehearsal", "gate")
 SCHEDULED = ("nightly", "second_chance")          # the kinds the clock starts
@@ -288,7 +288,9 @@ def last_good():
                     and _time(record["taken_at"]) is not None
                     and all(night.SHA256.match(str(record[k])) for k in ("dump_sha256", "files_sha256"))
                     and night._counts(record["tables"]) and isinstance(record["facts"], dict))
-    except (KeyError, TypeError):
+        if "recipe" in record:                 # what Restore and the bench will run (slice 4); none is the default
+            recipe.validate(record["recipe"], {})
+    except (KeyError, TypeError, recipe.RecipeRefused):
         readable = False
     if not readable:
         raise LastGoodUnreadable(f"last-good/{newest['name']} has the wrong shape")
@@ -296,12 +298,14 @@ def last_good():
 
 
 def save_last_good(run, manifest):
-    """Adds last-good/<run_id>.json for the backup of MANIFEST, which passed tonight. Never replaces. True if it is
-    in Box; a Box problem is only printed, because the verdict doesn't depend on it."""
+    """Adds last-good/<run_id>.json for the backup of MANIFEST, which passed tonight with MANIFEST["recipe"] (drill
+    adds it). Never replaces. True if it is in Box; a Box problem is only printed, because the verdict doesn't
+    depend on it."""
     record = {"format": 1, "backup_id": manifest["backup_id"], "taken_at": manifest["taken_at"],
               "proven_at": iso(settings.now()), "run_id": run["run_id"], "dump_sha256": manifest["dump"]["sha256"],
               "files_sha256": manifest["files"]["sha256"], "tables": manifest["tables"], "facts": manifest["facts"],
-              "photos": "not_checked"}
+              "recipe": manifest["recipe"],
+              "photos": "pass" if "photos" in manifest else "not_checked"}      # it passed: with a list, they did
     try:
         folder = box.folder("last-good", box.folder(settings.BOX_ROOT, "0"))
         box.upload(folder, run["run_id"] + ".json", json.dumps(record, indent=1).encode())

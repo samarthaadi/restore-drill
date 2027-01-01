@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from bench import attempt
-from common import memos, pg, settings
+from common import memos, pg, recipe, settings
 
 INSTANCE = secrets.token_hex(6)          # new every time the service starts, so a restart shows
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -161,22 +161,22 @@ def _running():
     return any(a["state"] == "running" for a in ATTEMPTS.values())
 
 
-def start_attempt():
-    """The new attempt's ID, or None if one is running or a file is missing."""
+def start_attempt(chosen):
+    """The new attempt's ID, or None if one is running or a file is missing. CHOSEN is its recipe."""
     with _attempts:
         if _running() or not all(os.path.exists(os.path.join(settings.BENCH_FILES, name)) for name in FILES):
             return None
         attempt_id = f"a{len(ATTEMPTS) + 1}"
         ATTEMPTS[attempt_id] = {"attempt_id": attempt_id, "state": "running", "step": "start"}
-    threading.Thread(target=_attempt, args=(attempt_id,), daemon=True).start()
+    threading.Thread(target=_attempt, args=(attempt_id, chosen), daemon=True).start()
     return attempt_id
 
 
-def _attempt(attempt_id):
+def _attempt(attempt_id, chosen):
     with settings.Awake():                    # background work alone doesn't keep a Sprite awake
         try:
             with open(os.path.join(settings.BENCH_FILES, "manifest.json")) as f:
-                result = attempt.run(json.load(f))
+                result = attempt.run(json.load(f), chosen)
         except Exception as e:                # whatever happens, the attempt ends, and never as a pass
             result = {"state": "error", "step": "start", "checks": [], "log": f"{type(e).__name__}: {e}"[-2000:]}
     with _attempts:
@@ -211,7 +211,12 @@ class Handler(BaseHTTPRequestHandler):
                 request = None
             if not isinstance(request, dict):
                 return self._send(400)
-            attempt_id = start_attempt()
+            chosen = request.get("recipe", recipe.DEFAULT)          # a body of {} is the default, as before slice 4
+            try:
+                recipe.validate(chosen, {})
+            except recipe.RecipeRefused:
+                return self._send(400)
+            attempt_id = start_attempt(chosen)
             if attempt_id is None:
                 return self._send(409)
             self._send(202, json.dumps({"attempt_id": attempt_id}).encode(), "application/json")

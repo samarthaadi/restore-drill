@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tarfile
@@ -188,7 +189,7 @@ class Run(Backup):
         self.assertEqual([c["id"] for c in answer["checks"]],
                          ["restores", "counts", "app_opens", "photo_files", "photos_open"])
         self.assertEqual(self.statuses(answer), {"restores": "pass", "counts": "pass", "app_opens": "not_checked",
-                                                 "photo_files": "not_checked", "photos_open": "not_checked"})
+                                                 "photo_files": "pass", "photos_open": "not_checked"})   # slice 4
         for check in answer["checks"]:
             self.assertEqual(set(check), {"id", "label", "status", "detail", "expected", "actual"})
         self.assertEqual(answer["profile"]["tables"], self.manifest["tables"])
@@ -215,6 +216,71 @@ class Run(Backup):
         first, second = self.run_attempt(), self.run_attempt()
         self.assertNotEqual(first["data_dir"], second["data_dir"])
         self.assertEqual(self.statuses(second)["restores"], "pass")
+
+
+class PhotoFiles(Backup):
+    """Slice 4: every photo in the manifest's list is in the restored folder, whole and unchanged."""
+
+    def repack(self, change):
+        """files.tar.gz again, with CHANGE(folder) applied to a copy of the photos first."""
+        folder = os.path.join(helpers.workdir(self), "data")
+        shutil.copytree(os.path.join(self.data, "assets"), os.path.join(folder, "assets"))
+        change(os.path.join(folder, "assets"))
+        with tarfile.open(os.path.join(self.files, "files.tar.gz"), "w:gz") as tar:
+            tar.add(os.path.join(folder, "assets"), arcname="assets")
+
+    def photo_files(self, manifest=None):
+        [found] = [c for c in self.run_attempt(manifest)["checks"] if c["id"] == "photo_files"]
+        return found
+
+    def test_all_there(self):
+        found = self.photo_files()
+        self.assertEqual((found["status"], found["expected"], found["actual"]), ("pass", 3, 3))
+
+    def test_one_missing(self):
+        self.repack(lambda assets: os.unlink(os.path.join(assets, sorted(os.listdir(assets))[0])))
+        found = self.photo_files()
+        self.assertEqual((found["status"], found["expected"], found["actual"]), ("fail", 3, 2))
+
+    def test_one_cut_short(self):
+        self.repack(lambda assets: os.truncate(os.path.join(assets, sorted(os.listdir(assets))[1]), 20))
+        self.assertEqual(self.photo_files()["status"], "fail")
+
+    def test_an_empty_list(self):
+        self.assertEqual(self.photo_files({**self.manifest, "photos": []})["status"], "pass")
+
+    def test_no_list_at_all(self):
+        old = {k: v for k, v in self.manifest.items() if k != "photos"}      # every backup before slice 4
+        found = self.photo_files(old)
+        self.assertEqual((found["status"], found["detail"]), ("not_checked", "this backup is older than the photo check"))
+
+    def test_nothing_private(self):
+        self.repack(lambda assets: os.unlink(os.path.join(assets, sorted(os.listdir(assets))[0])))
+        text = json.dumps(self.photo_files())
+        self.assertNotIn(self.home, text)
+        self.assertNotIn("photo-", text)                      # no file names
+
+
+class Recipe(unittest.TestCase):
+    """Slice 4: POST /attempts carries the recipe; one that isn't allowed is refused before anything is done."""
+
+    setUp, send_all, start, wait = Start.setUp, Start.send_all, Start.start, Start.wait      # not Start's tests again
+
+    def test_the_default_and_others(self):
+        self.send_all()
+        self.assertEqual(self.start(json.dumps({"recipe": helpers.DEFAULT_RECIPE, "keep_open": False}).encode())[0], 202)
+        self.wait("a1")
+        person = {**helpers.DEFAULT_RECIPE, "origin": "person"}
+        self.assertEqual(self.start(json.dumps({"recipe": person, "keep_open": False}).encode())[0], 202)
+
+    def test_refused(self):
+        self.send_all()
+        for r in ({**helpers.DEFAULT_RECIPE, "steps": [{"type": "unpack_files"}, {"type": "restore_db"}]},
+                  {**helpers.DEFAULT_RECIPE, "steps": helpers.DEFAULT_RECIPE["steps"] + [{"type": "shell"}]},
+                  "default", None):
+            with self.subTest(r):
+                self.assertEqual(self.start(json.dumps({"recipe": r, "keep_open": False}).encode())[0], 400)
+        self.assertEqual(helpers.get(self.bench.url + "/attempts/a1")[0], 404)      # nothing was started
 
 
 class Counts(unittest.TestCase):

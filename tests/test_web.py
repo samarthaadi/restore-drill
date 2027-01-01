@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -15,7 +16,8 @@ NOW = dt.datetime(2027, 1, 1, 5, 0, 49, tzinfo=dt.timezone.utc)
 FIELDS = {"headline", "verdict", "reason", "kind", "started_at", "finished_at", "planted", "recover_seconds",
           "last_proven_at", "loss_text", "checks", "findings", "explanation", "stages", "notes_expected",
           "notes_restored", "photos_expected", "photos_opened", "usual_checks", "investigation", "nights",
-          "next_run_at", "overdue", "report_saved"}                       # the contract's list, and nothing else
+          "next_run_at", "overdue", "report_saved",
+          "photos_found"}                       # the contract's list, and nothing else; photos_found from slice 4
 SECRETS = ("owner", "10.0.0.5", "sprite.internal", "conn_", "heliotrope-ledger", "memos.dump", "restored-5f0c9a1e",
            "9f2c41d07a1b", "Traceback", "2027-01-01T050002Z", "a1b2c3d", "note text", "@example.com")
 
@@ -187,6 +189,39 @@ class View(unittest.TestCase):
                                           "If the app broke now, you'd lose at most 6 hours."))
 
 
+class PhotoLine(unittest.TestCase):
+    """Slice 4: "20 of 20 photo files are in the backup and undamaged. Not opened in the app." From the check's count
+    only, and only when the check ran."""
+
+    def view(self, status, actual, expected=20):
+        run = record()
+        run["attempts"][0]["checks"][5] = check("photo_files", status, expected=expected, actual=actual)
+        return web.public_view(run, NOW)
+
+    def test_counted(self):
+        self.assertEqual((self.view("pass", 20)["photos_found"], self.view("pass", 20)["photos_expected"]), (20, 20))
+        self.assertEqual(self.view("fail", 18)["photos_found"], 18)
+
+    def test_not_claimed(self):
+        self.assertIsNone(self.view("not_checked", None)["photos_found"])      # a backup from before the check
+        self.assertIsNone(self.view("error", 20)["photos_found"])
+        for odd in ("20", True, -1, 2.5, None, [20]):
+            self.assertIsNone(self.view("pass", odd)["photos_found"], odd)
+        self.assertIsNone(web.public_view(record(attempts=[]), NOW)["photos_found"])
+
+    def test_the_count_is_the_checks_own(self):
+        # the facts count every photo, also those Memos keeps inside the database, which have no file to check
+        self.assertEqual((self.view("pass", 19, expected=19)["photos_found"],
+                          self.view("pass", 19, expected=19)["photos_expected"]), (19, 19))
+        self.assertEqual(self.view("not_checked", None, expected=None)["photos_expected"], 20)
+
+    def test_the_words_on_the_page(self):
+        with open(web.PAGE) as f:
+            page = f.read()
+        self.assertIn("photo files are in the backup and undamaged. Not opened in the app.", page)
+        self.assertIn("photos_found", page)
+
+
 class Page(unittest.TestCase):
     def setUp(self):
         helpers.use(self, {"RD_BASE": helpers.workdir(self)})
@@ -338,6 +373,267 @@ class Page(unittest.TestCase):
         self.assertIn("&lt;script&gt;", body)
 
 
+class RestoreStandIn:
+    """The restore service on demo-app, in this process: it records what it is sent and answers as told."""
+
+    def __init__(self, test):
+        self.posted, self.asked = [], []
+        self.start = (202, None)          # None: the job ID it was sent
+        self.progress = {"state": "running", "step": "download", "steps": [{"name": "download", "seconds": 1.2}],
+                         "error": None, "live_untouched": True}
+        self.progress_status, self.health, self.slow_s = 200, [], 0        # health: statuses of the first /health
+        stand_in = self
+
+        class Handler(helpers.Quiet):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                stand_in.posted.append((self.path, body))
+                time.sleep(stand_in.slow_s)
+                answer = stand_in.start[1] if stand_in.start[1] is not None else {"job_id": body.get("job_id")}
+                self.send(stand_in.start[0], json.dumps(answer).encode())
+
+            def do_GET(self):
+                stand_in.asked.append(self.path)
+                if self.path == "/health":
+                    return self.send(stand_in.health.pop(0) if stand_in.health else 200, b'{"ok": true}')
+                self.send(stand_in.progress_status, json.dumps(stand_in.progress).encode())
+        self.url = f"http://127.0.0.1:{helpers.serve(test, Handler).server_port}"
+        helpers.use(test, {"RD_RESTORE_URL": self.url})
+
+
+GOOD_RECORD = {"format": 1, "backup_id": "2026-12-31T020003Z", "taken_at": "2026-12-31T02:00:03Z",
+               "proven_at": "2026-12-31T05:00:41Z", "run_id": "2026-12-31T050002Z", "dump_sha256": "a" * 64,
+               "files_sha256": "b" * 64, "tables": {"memo": {"rows": 13, "columns": {}}, "user": {"rows": 1, "columns": {}}},
+               "facts": {"notes": 12, "photos": 3, "empty_notes": 0, "active_admins": 1}, "photos": "pass"}
+
+
+class Owner(unittest.TestCase):
+    """Slice 4: the owner page, behind Fly's sign-in. It has the buttons; every POST needs its token, the
+    same-origin header and the typed name, and Restore always uses the record in Box, read when it is pressed."""
+
+    def setUp(self):
+        helpers.use(self, {"RD_BASE": helpers.workdir(self), "RD_BOX_PATIENCE_S": "0.3", "RD_BOX_FIRST_WAIT_S": "0.01",
+                           "RD_BOX_LONGEST_WAIT_S": "0.05", "RD_WAKE_PATIENCE_S": "0.5", "RD_POLL_S": "0.05"})
+        self.box = helpers.SmallBox(self)
+        self.restore = RestoreStandIn(self)
+        self.url = f"http://127.0.0.1:{helpers.serve(self, web.handler('owner')).server_port}"
+        patcher = mock.patch("subprocess.Popen")
+        self.popen = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def record(self, name="2026-12-31T050002Z.json", record=GOOD_RECORD):
+        root = self.box.folder_named("restore-drill") or self.box.add_folder("restore-drill", "0")
+        folder = self.box.folder_named("restore-drill", "last-good") or self.box.add_folder("last-good", root)
+        self.box.add_file(name, folder, record if isinstance(record, bytes) else json.dumps(record).encode())
+
+    def token(self):
+        status, body = helpers.get(self.url + "/")
+        self.assertEqual(status, 200)
+        found = re.search(r'<meta name="token" content="([^"]+)">', body.decode())
+        self.assertIsNotNone(found, "the owner page carries its token")
+        return found[1]
+
+    def post(self, path, body=None, token=None, site="same-origin", raw=None):
+        headers = {"Content-Type": "application/json", "X-Token": self.token() if token is None else token}
+        if site is not None:
+            headers["Sec-Fetch-Site"] = site
+        data = raw if raw is not None else json.dumps({"type_name": "memos"} if body is None else body).encode()
+        status, answer = helpers.request("POST", self.url + path, headers, data=data)
+        try:
+            return status, json.loads(answer)
+        except ValueError:
+            return status, answer
+
+    def test_the_page_has_the_buttons_and_a_token(self):
+        body = helpers.get(self.url + "/")[1].decode()
+        self.assertIn("<button", body)
+        self.assertGreaterEqual(len(self.token()), 20)
+        self.assertEqual(self.token(), self.token())              # the same for this service's life
+        public = f"http://127.0.0.1:{helpers.serve(self, web.handler('public')).server_port}"
+        text = helpers.get(public + "/")[1].decode().lower()
+        self.assertNotIn(self.token().lower(), text)
+        self.assertNotIn("<button", text)
+
+    def test_it_shows_the_same_state(self):
+        ledger.save(record())
+        self.assertEqual(json.loads(helpers.get(self.url + "/api/state")[1])["verdict"], "recoverable")
+        self.assertEqual(helpers.get(self.url + "/healthz")[0], 200)
+
+    def test_restore(self):
+        self.record()
+        status, answer = self.post("/api/restore")
+        self.assertEqual(status, 202, answer)
+        [(path, sent)] = self.restore.posted
+        sent = dict(sent)
+        self.assertRegex(sent.pop("job_id"), r"^[0-9a-f]{16}$")      # made by the agent, at random
+        self.assertEqual((path, sent), ("/restore", {
+            "backup_id": GOOD_RECORD["backup_id"], "dump_sha256": "a" * 64, "files_sha256": "b" * 64,
+            "recipe": helpers.DEFAULT_RECIPE, "expected": {"tables": GOOD_RECORD["tables"]}}))   # no recipe: the default
+        self.assertEqual(self.post("/api/restore")[0], 202)
+        self.assertNotEqual(self.restore.posted[1][1]["job_id"], self.restore.posted[0][1]["job_id"])
+
+    def test_read_from_box_when_pressed(self):
+        self.record()
+        self.assertEqual(self.post("/api/restore")[0], 202)
+        person = {**helpers.DEFAULT_RECIPE, "origin": "person"}
+        newer = {**GOOD_RECORD, "backup_id": "2027-01-01T020003Z", "taken_at": "2027-01-01T02:00:03Z",
+                 "dump_sha256": "c" * 64, "recipe": person}
+        self.record("2027-01-01T050002Z.json", newer)
+        self.assertEqual(self.post("/api/restore")[0], 202)
+        sent = self.restore.posted[-1][1]
+        self.assertEqual((sent["backup_id"], sent["dump_sha256"], sent["recipe"]), (newer["backup_id"], "c" * 64, person))
+
+    def assert_nothing_done(self):
+        self.assertEqual(self.restore.posted, [])
+        self.popen.assert_not_called()
+
+    def test_every_post_needs_the_token(self):
+        self.record()
+        for path in ("/api/restore", "/api/drill"):
+            for token in ("", "x" * 43, self.token() + "x", self.token().upper()):
+                with self.subTest(path=path, token=token):
+                    self.assertEqual(self.post(path, token=token)[0], 403)
+        self.assert_nothing_done()
+
+    def test_every_post_needs_the_same_origin(self):
+        self.record()
+        for path in ("/api/restore", "/api/drill"):
+            for site in (None, "cross-site", "same-site", "none", "Same-Origin "):
+                with self.subTest(path=path, site=site):
+                    self.assertEqual(self.post(path, site=site)[0], 403)
+        self.assert_nothing_done()
+
+    def test_the_typed_name(self):
+        self.record()
+        for body in ({"type_name": "Memos"}, {"type_name": " memos"}, {"type_name": "memo"}, {}, [], {"type_name": None}):
+            with self.subTest(body):
+                self.assertEqual(self.post("/api/restore", body)[0], 400)
+        for raw in (b"", b"not json", b'"memos"'):
+            self.assertEqual(self.post("/api/restore", raw=raw)[0], 400, raw)
+        self.assert_nothing_done()
+
+    def refused(self):
+        status, answer = self.post("/api/restore")
+        self.assertGreaterEqual(status, 400)
+        self.assertIsInstance(answer.get("error"), str)
+        self.assertTrue(answer["error"])
+        self.assertEqual(self.restore.posted, [])
+        return answer["error"]
+
+    def test_no_record_unreadable_or_box_down(self):
+        words = [self.refused()]                                   # no record at all
+        self.record(record=b"{")
+        words.append(self.refused())
+        self.box.outage = lambda: 500
+        words.append(self.refused())
+        self.assertEqual(len(set(words)), 3, words)               # each says why
+        for w in words:
+            self.assertNotIn("/", w)
+
+    def test_a_restore_already_running(self):
+        self.record()
+        self.restore.start = (409, {})
+        status, answer = self.post("/api/restore")
+        self.assertEqual(status, 409)
+        self.assertTrue(answer["error"])
+
+    def test_the_restore_service_does_not_answer(self):
+        self.record()
+        helpers.use(self, {"RD_RESTORE_URL": f"http://127.0.0.1:{helpers.free_port()}"})
+        status, answer = self.post("/api/restore")
+        self.assertGreaterEqual(status, 500)
+        self.assertTrue(answer["error"])
+        self.assertEqual(json.loads(helpers.get(self.url + "/api/restore")[1]).get("state"), None)
+
+    def progress(self):
+        status, body = helpers.get(self.url + "/api/restore")
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def test_progress(self):
+        self.assertIsNone(self.progress().get("state"))            # nothing asked yet
+        self.record()
+        self.post("/api/restore")
+        self.restore.progress = {**self.restore.progress, "data_dir": "/home/sprite/memos-data", "db": "memos_restore_x"}
+        shown = self.progress()
+        self.assertEqual(shown, {"state": "running", "step": "download", "steps": [{"name": "download", "seconds": 1.2}],
+                                 "error": None, "live_untouched": True})
+        self.assertEqual(self.restore.asked[-1], "/restore/" + self.restore.posted[-1][1]["job_id"])
+        fixed = "The backup in Box is not the one that was proven."
+        self.restore.progress = {**self.restore.progress, "state": "error", "error": fixed}
+        self.assertEqual(self.progress()["error"], fixed)
+        self.restore.progress = {**self.restore.progress, "error": "Traceback: /home/sprite/memos-data heliotrope-ledger"}
+        error = self.progress()["error"]
+        self.assertTrue(error)
+        for private in ("Traceback", "/home", "heliotrope"):
+            self.assertNotIn(private, error)
+        self.restore.progress = {"state": "<b>", "steps": "x", "live_untouched": "yes"}
+        odd = self.progress()
+        self.assertNotIn("<b>", json.dumps(odd))
+        self.assertIsNot(odd.get("live_untouched"), True)          # never claimed without an answer that says so
+
+    def test_it_wakes_the_notes_app_first(self):
+        self.record()
+        self.restore.health = [503, 503]                          # waking up
+        self.assertEqual(self.post("/api/restore")[0], 202)
+        self.assertEqual(self.restore.asked, ["/health"] * 3)       # asked until it answered, then the restore
+        self.assertEqual(len(self.restore.posted), 1)
+
+    def test_it_does_not_wake(self):
+        self.record()
+        self.restore.health = [503] * 1000
+        status, answer = self.post("/api/restore")
+        self.assertGreaterEqual(status, 500)
+        self.assertIn("Nothing was sent", answer["error"])
+        self.assertEqual(self.restore.posted, [])
+
+    def test_a_slow_answer_may_have_started_it(self):
+        self.record()
+        helpers.use(self, {"RD_HTTP_TIMEOUT_S": "0.3"})
+        self.restore.slow_s = 1
+        status, answer = self.post("/api/restore")
+        self.assertEqual((status, answer), (504, {"error": "The notes app did not answer in time. "
+                                                           "The restore may have started."}))
+        self.assertEqual(self.progress()["state"], "running")         # and the page goes on asking
+        self.assertEqual(self.restore.asked[-1], "/restore/" + self.restore.posted[0][1]["job_id"])
+
+    def test_a_job_the_service_no_longer_knows(self):
+        self.record()
+        self.post("/api/restore")
+        self.restore.progress_status = 404                           # the service was restarted
+        self.assertEqual(self.progress(), {"state": "unknown", "step": None, "steps": [], "live_untouched": False,
+                                           "error": "The restore was interrupted. If a swap had begun, it was undone."})
+
+    def test_the_service_stops_answering(self):
+        self.record()
+        self.post("/api/restore")
+        helpers.use(self, {"RD_RESTORE_URL": f"http://127.0.0.1:{helpers.free_port()}"})
+        shown = self.progress()
+        self.assertIn("state", shown)                               # {} would mean nothing was asked
+        self.assertIsNone(shown["state"])
+        with open(web.PAGE) as f:
+            page = f.read()
+        self.assertIn("The restore service on the notes app does not answer.", page)   # and it goes on asking
+
+    def test_drill(self):
+        status, _ = self.post("/api/drill", {})
+        self.assertEqual(status, 202)
+        self.popen.assert_called_once()
+        argv = self.popen.call_args.args[0]
+        self.assertEqual(argv[-4:], ["-m", "agent.night", "--kind", "manual"])
+        self.assertTrue(self.popen.call_args.kwargs.get("start_new_session"))     # detached: it outlives the request
+
+    def test_the_public_page_refuses_them(self):
+        public = f"http://127.0.0.1:{helpers.serve(self, web.handler('public')).server_port}"
+        self.record()
+        for path in ("/api/restore", "/api/drill"):
+            status, _ = helpers.request("POST", public + path, {"Sec-Fetch-Site": "same-origin"},
+                                        data=b'{"type_name": "memos"}')
+            self.assertEqual(status, 405)
+        self.assertEqual(helpers.get(public + "/api/restore")[0], 404)
+        self.assert_nothing_done()
+
+
 class Command(unittest.TestCase):
     def run_web(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith("RD_")}
@@ -359,8 +655,19 @@ class Command(unittest.TestCase):
                 time.sleep(0.05)
         self.fail("the page did not start")
 
-    def test_only_public_for_now(self):
-        self.assertNotEqual(self.run_web("owner", str(helpers.free_port())).wait(5), 0)
+    def test_owner(self):                  # slice 4: the owner page starts too
+        port = helpers.free_port()
+        self.run_web("owner", str(port))
+        for _ in range(100):
+            try:
+                self.assertIn("<button", helpers.get(f"http://127.0.0.1:{port}/")[1].decode())
+                return
+            except OSError:
+                time.sleep(0.05)
+        self.fail("the owner page did not start")
+
+    def test_unknown_mode(self):
+        self.assertNotEqual(self.run_web("admin", str(helpers.free_port())).wait(5), 0)
 
 
 ORG = "acme-test-org"          # a made-up organization: the real one is only in ops/local.env
@@ -389,7 +696,7 @@ elif "flock" in args:
     if told("change_on_lock", ""):
         with open(told("change_on_lock", ""), "a") as f:
             f.write("# changed while waiting\n")
-    sys.exit(int(told("lock", "0")))
+    sys.exit(int(told("app_lock" if "/home/sprite/rd-app.lock" in args else "lock", "0")))
 elif args[:2] == ["sprites", "url"]:
     print(told("url", ""))
 elif args[:3] == ["sprites", "automations", "get"]:
@@ -424,6 +731,7 @@ class Ops(unittest.TestCase):
                      f'[ -f {self.fly}/change_in_tests ] && echo "# changed" >> "$(cat {self.fly}/change_in_tests)"; '
                      f'exit "$(cat {self.fly}/tests 2>/dev/null || echo 0)"')
         self.page(b"<html>Recoverable.</html>")
+        self.signed_out(401, 401)
 
     def env_file(self, **values):
         values = {"ORG": ORG, "TZ_NAME": "UTC", "MODEL": "test-model-x", **values}
@@ -437,9 +745,16 @@ class Ops(unittest.TestCase):
     def page(self, body, status=200):
         self.tell("url", "Your sprite: " + helpers.Fixed(self, status, body).url + "\n")
 
+    def signed_out(self, owner, restore):
+        """What the owner page and the restore service answer a signed-out visitor (slice 4). DEPLOY_OWNER_URL and
+        DEPLOY_RESTORE_URL stand in for their addresses, for tests only."""
+        self.addresses = {"DEPLOY_OWNER_URL": helpers.Fixed(self, owner, b"signed out").url + "/",
+                          "DEPLOY_RESTORE_URL": helpers.Fixed(self, restore, b"signed out").url + "/health"}
+
     def ops(self, script, *args, now=None):
         path = [p for p in os.environ["PATH"].split(":") if ".fly" not in p]          # never the real fly
-        env = {"HOME": os.path.join(self.root, "home"), "PATH": ":".join(path), "FAKE_FLY": self.fly}
+        env = {"HOME": os.path.join(self.root, "home"), "PATH": ":".join(path), "FAKE_FLY": self.fly,
+               **self.addresses}
         if now:
             env["DEPLOY_NOW"] = now
         done = subprocess.run(["/bin/bash", os.path.join(self.root, "ops", script), *args], env=env,
@@ -542,6 +857,26 @@ class Deploy(Ops):
         self.assertFalse(any("restart" in s or "settings set" in s or "checkpoint" in s for s in said), said)
         self.assertIn("drill", self.output)
 
+    def test_it_waits_for_the_notes_apps_lock(self):
+        # a backup or a restore on demo-app holds it: new code must not land in the middle of either
+        for what, waits in (("all", True), ("app", True), ("agent", False), ("bench", False)):
+            with self.subTest(what):
+                if os.path.exists(os.path.join(self.fly, "log")):
+                    os.remove(os.path.join(self.fly, "log"))
+                self.assertEqual(self.deploy(what), 0, self.output)
+                calls = self.calls()
+                locks = [i for i, c in enumerate(calls) if "flock" in c and "/home/sprite/rd-app.lock" in c]
+                self.assertEqual(len(locks), 1 if waits else 0)
+                if waits:
+                    self.assertEqual(calls[locks[0]][calls[locks[0]].index("-s") + 1], "demo-app")
+                    first_send = next(i for i, c in enumerate(calls) if "--stdin" in c and "demo-app" in c)
+                    self.assertLess(locks[0], first_send)
+        os.remove(os.path.join(self.fly, "log"))
+        self.tell("app_lock", "1")
+        self.assertEqual(self.deploy("app"), 1)
+        self.assertEqual(self.sent(), [])
+        self.assertIn("backup or a restore", self.output)
+
     def test_the_lock_is_on_the_agent(self):
         self.deploy("bench")
         [lock] = [c for c in self.calls() if "flock" in c]
@@ -611,6 +946,37 @@ class Check(Ops):
         self.assertEqual(self.ops("deploy.sh", "check"), 1)
         self.tell("url", f"http://127.0.0.1:{helpers.free_port()}")      # nothing listens there
         self.assertEqual(self.ops("deploy.sh", "check"), 1)
+
+
+class NewServices(Ops):
+    """Slice 4: deploy.sh restarts owner and restore with the new code, and checks that both refuse a stranger."""
+
+    def restarted(self):
+        return [c[-2:] for c in self.calls() if c[:3] == ["sprites", "services", "restart"]]
+
+    def test_restarts(self):
+        for what, expected in (("all", [["drill-agent", "http"], ["drill-agent", "owner"], ["demo-app", "http"],
+                                        ["demo-app", "restore"]]),
+                               ("agent", [["drill-agent", "http"], ["drill-agent", "owner"]]),
+                               ("app", [["demo-app", "http"], ["demo-app", "restore"]]), ("bench", []), ("check", [])):
+            with self.subTest(what):
+                if os.path.exists(os.path.join(self.fly, "log")):
+                    os.remove(os.path.join(self.fly, "log"))
+                self.assertEqual(self.deploy(what), 0, self.output)
+                self.assertEqual(sorted(self.restarted()), sorted(expected))
+
+    def test_both_refuse_a_stranger(self):
+        self.assertEqual(self.ops("deploy.sh", "check"), 0, self.output)
+        for owner, restore in ((200, 401), (401, 200), (302, 401), (401, 403), (404, 401)):
+            with self.subTest(owner=owner, restore=restore):
+                self.signed_out(owner, restore)
+                self.assertEqual(self.ops("deploy.sh", "check"), 1)
+                self.assertIn("FAILED", self.output)
+
+    def test_no_answer_is_no_refusal(self):
+        self.addresses["DEPLOY_RESTORE_URL"] = f"http://127.0.0.1:{helpers.free_port()}/health"    # nothing there
+        self.assertEqual(self.ops("deploy.sh", "check"), 1)
+        self.assertIn("FAILED", self.output)
 
 
 class Schedules(Ops):

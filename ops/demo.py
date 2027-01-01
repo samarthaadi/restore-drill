@@ -1,17 +1,20 @@
-"""Fills the notes app for the demo, and plants a broken backup. Runs on demo-app:
-python3 -m ops.demo seed --notes 240 --photos 20, and python3 -m ops.demo cut_off."""
+"""Fills the notes app for the demo, plants a broken backup, and destroys it. Runs on demo-app:
+python3 -m ops.demo seed --notes 240 --photos 20, python3 -m ops.demo cut_off, and
+python3 -m ops.demo destroy notes|database --yes-really."""
 import argparse
 import base64
 import datetime
+import json
 import os
 import secrets
+import shutil
 import struct
 import sys
 import tempfile
 import zlib
 
-from app import backup
-from common import box, memos, pg, settings
+from app import backup, restore_service
+from common import box, memos, pg, recipe, settings
 
 SECRET_WORD = "heliotrope-ledger"         # in some notes; must never appear outside the app, the bench and Box
 
@@ -96,7 +99,7 @@ def cut_off():
         raise ValueError(f"no cut of {', '.join(f'{p}%' for p in CUTS)} passes the quick look and fails a restore; "
                          "the dump is too small. Seed more notes. Nothing was uploaded")
 
-    with settings.Awake(), tempfile.TemporaryDirectory() as work:
+    with backup.lock(), settings.Awake(), tempfile.TemporaryDirectory() as work:     # a backup: never in a restore
         try:
             manifest = backup.make(work, settings.MEMOS_DB, tamper=tamper)
             backup.send(work, manifest, note=f"Broken on purpose for the demo by ops.demo cut_off: memos.dump was cut "
@@ -109,17 +112,79 @@ def cut_off():
     return 0
 
 
+def _last_good():
+    """True if the Restore button could use the newest last-good record in Box: it has all a restore needs, and
+    the backup's folder holds the files with its proven hashes."""
+    try:
+        folder = box.find_folder(settings.BOX_ROOT, "last-good")
+        names = [e for e in box.items(folder) if e["type"] == "file" and e["name"].endswith(".json")] if folder else []
+        if not names:
+            return False
+        newest = max(names, key=lambda e: e["name"])
+        record = json.loads(box.download(newest["id"], newest["size"], newest["sha1"]))
+        request = {"backup_id": record["backup_id"], "dump_sha256": record["dump_sha256"],   # as the agent asks
+                   "files_sha256": record["files_sha256"], "recipe": record.get("recipe", recipe.DEFAULT),
+                   "expected": {"tables": record["tables"]}}
+        if not restore_service.readable(request):
+            return False
+        restore_service.download(request)
+        return True
+    except (box.BoxError, restore_service.Stop, ValueError, AttributeError, KeyError, TypeError):
+        return False
+
+
+def destroy(what):
+    """The two disasters, on purpose: empty the notes and photos, or remove the whole database. Never during a
+    backup or a restore, and never on a half-done swap."""
+    try:
+        held = backup.lock(wait=False)
+    except BlockingIOError:
+        print("STOP: a backup or a restore is running on the notes app, so nothing was destroyed. Try again later.")
+        return 1
+    with held:
+        if os.path.exists(backup.swap_record()):
+            print("STOP: a restore's swap was cut short and is not repaired yet, so nothing was destroyed. "
+                  "Restart the restore service to repair it.")
+            return 1
+        return _destroy(what)
+
+
+def _destroy(what):
+    if not _last_good():
+        print("STOP: there is no last good backup in Box that Restore could use, so nothing was destroyed.")
+        return 1
+    if what == "notes":
+        pg.psql(pg.env(settings.MEMOS_DB, "memos"),
+                "TRUNCATE memo, attachment, memo_relation, memo_share, reaction RESTART IDENTITY CASCADE;")
+        for folder in ("assets", ".thumbnail_cache"):
+            shutil.rmtree(os.path.join(settings.MEMOS_DATA, folder), ignore_errors=True)
+        print("destroyed the notes, their photos and their links (planted). Press Restore on the owner page.")
+    else:
+        pg.psql(pg.env("postgres", "postgres"), 'DROP DATABASE :"db" WITH (FORCE);', db=settings.MEMOS_DB)
+        print("destroyed the whole database (planted). Press Restore on the owner page.")
+    return 0
+
+
 def main(argv):
-    parser = argparse.ArgumentParser(prog="ops.demo")
+    parser = argparse.ArgumentParser(prog="ops.demo", allow_abbrev=False)    # --yes is not --yes-really
     sub = parser.add_subparsers(dest="command", required=True)
     filling = sub.add_parser("seed")
     filling.add_argument("--notes", type=int, default=240)
     filling.add_argument("--photos", type=int, default=20)
     filling.add_argument("--create-owner", action="store_true")
     sub.add_parser("cut_off", help="upload a backup that is broken on purpose, labelled as planted")
+    breaking = sub.add_parser("destroy", allow_abbrev=False, help="break the live app on purpose")
+    breaking.add_argument("what", choices=["notes", "database"])
+    breaking.add_argument("--yes-really", action="store_true", required=True)
     args = parser.parse_args(argv)
     if args.command == "cut_off":
         return cut_off()
+    if args.command == "destroy":
+        try:
+            return destroy(args.what)
+        except pg.PgError as e:
+            print(f"STOP: {e}")
+            return 1
     if args.create_owner and not create_owner(settings.MEMOS_URL):
         return 1
     try:

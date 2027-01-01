@@ -605,6 +605,113 @@ class LocalBench:
         return sorted(os.listdir(files)) if os.path.isdir(files) else []
 
 
+DEFAULT_RECIPE = {"format": 1, "postgres_major": 17, "origin": "default",
+                  "steps": [{"type": "restore_db"}, {"type": "unpack_files"}]}      # as contracts-data says
+OWNER_PASSWORD = "owner-pw-" + secrets.token_hex(6)
+_hash = {}
+
+
+def _password_hash():
+    """Once per test run: Memos's hash of OWNER_PASSWORD, made by the real Memos on a scratch database."""
+    if "hash" not in _hash:
+        from common import memos, settings
+        db, data_dir = "rd_pw_" + secrets.token_hex(4), tempfile.mkdtemp()
+        sql(f"CREATE DATABASE {db} OWNER memos TEMPLATE template0")
+        with mock.patch.object(settings, "MEMOS", os.environ["RD_TEST_MEMOS"]):
+            copy = memos.start(db, data_dir, free_port())
+        try:
+            request("POST", copy.url + "/api/users", {"Content-Type": "application/json"},
+                    data=json.dumps({"username": "x", "password": OWNER_PASSWORD, "displayName": "X"}).encode())
+        finally:
+            memos.stop(copy)
+        _hash["hash"] = sql("SELECT password_hash FROM \"user\"", db).strip()
+        sql(f"DROP DATABASE {db} WITH (FORCE)")
+        shutil.rmtree(data_dir, True)
+    return _hash["hash"]
+
+
+class LiveApp:
+    """The live notes app of demo-app, in this process: a copy of the seeded Memos whose photo references point into
+    its own data folder (as on demo-app), the owner's password OWNER_PASSWORD, a Memos serving it, and RD_ settings
+    for all of it. SPRITE_ENV is a stand-in whose "services stop|start http" stop and start that Memos, as told:
+
+    stop_delay: seconds between "stop" and Memos going away (the command itself returns at once, as live);
+                None: it never goes away. stop_fails: "stop" exits 1 and does nothing.
+    start: "ok"; "fail" (exits 1, nothing starts); "dead" (exits 0, but Memos never answers);
+           "fail once" and "dead once" (that, then "ok").
+    """
+
+    def __init__(self, test):
+        self.test = test
+        self.db, self.data = memos_db(test)
+        sql(f"UPDATE attachment SET reference = '{self.data}/assets/' || substring(reference from '[^/]+$')", self.db)
+        sql(f"UPDATE \"user\" SET password_hash = '{_password_hash()}' WHERE username = 'owner'", self.db)
+        self.dir, self.port = workdir(test), free_port()
+        self.url, self.copy = f"http://127.0.0.1:{self.port}", None
+        self.stop_delay, self.stop_fails, self.start_mode, self.asked = 0.0, False, "ok", []
+        live = self
+
+        class Control(Quiet):
+            def do_POST(self):
+                _, _, what, name = self.path.split("/")
+                live.asked.append((what, name))
+                self.send(204 if name == "http" and live.service(what) else 500)
+
+        with open(os.path.join(self.dir, "app"), "w") as f:
+            f.write(f"http://127.0.0.1:{serve(test, Control).server_port}")
+        binary = os.path.join(self.dir, "memos")       # its own path, so the Memos of other tests don't count as it
+        os.symlink(os.environ["RD_TEST_MEMOS"], binary)
+        use(test, {"RD_MEMOS_DB": self.db, "RD_MEMOS_DATA": self.data, "RD_MEMOS_URL": self.url, "RD_MEMOS": binary})
+        patcher = mock.patch("common.settings.SPRITE_ENV", sprite_env(self.dir))
+        patcher.start()
+        test.addCleanup(patcher.stop)
+        test.addCleanup(self.stop_now)
+        self.start_now()
+
+    def service(self, what):
+        """What the stand-in's "services WHAT http" does. True if it exits 0."""
+        if what == "stop":
+            if self.stop_fails:
+                return False
+            if self.stop_delay is not None:
+                timer = threading.Timer(self.stop_delay, self.stop_now)
+                timer.daemon = True
+                timer.start()
+            return True
+        mode = self.start_mode
+        if mode.endswith(" once"):
+            self.start_mode, mode = "ok", mode[:-len(" once")]
+        if mode == "fail":
+            return False
+        if mode == "ok" and not self.answering():
+            self.start_now()
+        return True
+
+    def start_now(self):
+        from common import memos
+        self.stop_now()
+        self.copy = memos.start(self.db, self.data, self.port)
+
+    def stop_now(self):
+        from common import memos
+        if self.copy:
+            memos.stop(self.copy)
+
+    def answering(self):
+        try:
+            return get(self.url + "/healthz", timeout=2)[0] == 200
+        except OSError:
+            return False
+
+    def sign_in(self, password=OWNER_PASSWORD):
+        """The status of signing in as owner."""
+        return request("POST", self.url + "/api/auth/signin", {"Content-Type": "application/json"},
+                       data=json.dumps({"passwordCredentials": {"username": "owner", "password": password}}).encode())[0]
+
+    def calls(self):
+        return calls(self.dir)
+
+
 def sprite_env(path):
     """The SPRITE_ENV setting for a stand-in that works in this folder."""
     return [sys.executable, HERE, "sprite-env", path]
@@ -630,6 +737,8 @@ def _read(path, name, default):
 def _stand_in(path, args):
     with open(os.path.join(path, "log"), "a") as f:
         f.write(json.dumps(args) + "\n")
+    if args[:1] == ["services"] and len(args) == 3:         # services stop|start NAME: the LiveApp in WORKDIR/app
+        return 0 if request("POST", f"{_read(path, 'app', '')}/_services/{args[1]}/{args[2]}")[0] == 204 else 1
     if args[:2] != ["sprite", "restore"]:
         return int(_read(path, "exit", "0"))
     what = _read(path, "restore", "ok")
