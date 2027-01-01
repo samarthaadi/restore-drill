@@ -13,7 +13,7 @@ from unittest import mock
 
 from app import backup
 from bench import attempt
-from common import pg, settings
+from common import memos, pg, settings
 from tests import helpers
 
 
@@ -225,6 +225,16 @@ class Run(Backup):
         self.assertTrue(os.path.basename(answer["data_dir"]).startswith("restored-"))
         self.assertEqual(sorted(os.listdir(os.path.join(answer["data_dir"], "assets"))),
                          sorted(os.listdir(os.path.join(self.data, "assets"))))
+
+    def test_the_time_of_the_checks_includes_the_app(self):
+        # slices 8 and 11: the page draws and replays "checks" as the time it really took
+        def slow(*args, real=memos.start):
+            time.sleep(1.5)
+            return real(*args)
+        with mock.patch.object(memos, "start", slow):
+            answer = self.run_attempt()
+        self.assertEqual(self.statuses(answer)["app_opens"], "pass")
+        self.assertGreaterEqual(answer["timings"]["checks_s"], 1.5)
 
     def test_nothing_private_in_the_answer(self):
         text = json.dumps(self.run_attempt())

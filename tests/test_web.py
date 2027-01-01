@@ -1257,8 +1257,8 @@ class Schedules(Ops):
 CONFIG = {"timezone": "UTC", "backup_at": "02:00", "drill_at": "05:00"}
 SERVING = threading.Lock()              # settings.BASE and settings.now are set for one request at a time
 ORDER = ("brand", "intro", "overdue", "planted", "when", "headline", "loss", "newest", "compare", "sub", "explanation",
-         "checks-title", "findings", "checks", "app", "photos", "stages", "report", "nights-title", "nights", "next", "how",
-         "code")                        # decision 3, from the top
+         "checks-title", "findings", "checks", "app", "photos", "stages-title", "stages", "replay", "report",
+         "nights-title", "nights", "next", "how", "code")                        # decision 3, from the top
 FRAME = """<!DOCTYPE html><html><body>
 <iframe src="/" style="width:320px;height:700px;border:0"></iframe>
 <iframe src="/" style="width:390px;height:700px;border:0"></iframe>
