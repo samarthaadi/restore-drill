@@ -6,12 +6,14 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 from agent import ledger, verdict
 from common import pg, settings
 
-UPSTREAM = "api.anthropic.com"
+UPSTREAM = "integrate.api.nvidia.com"
+WAITS_S = (1, 4)                       # before asking again, when it is busy (429) or has a fault of its own (5xx)
 MAX_WORDS = 60
 ERROR_LINES = 20
 SYSTEM = ("You explain a bad night of a nightly backup test to the owner of a small notes app, in plain words. "
@@ -32,8 +34,8 @@ RESTORED = re.compile(r"\brestored[_-]\w+")            # the bench's restored-<t
 
 
 def address():
-    """The model's address on Fly's connection, or None: the connected api.anthropic.com entry of the gateway
-    list, as for Box. Nobody's "available" or "restricted" entry ever counts."""
+    """The model's address on Fly's connection, or None: the connected UPSTREAM entry of the gateway list,
+    as for Box. Nobody's "available" or "restricted" entry ever counts."""
     try:
         with urllib.request.urlopen(settings.GATEWAY_URL, timeout=settings.HTTP_TIMEOUT_S) as r:
             found = json.loads(r.read())["connections"]
@@ -45,7 +47,7 @@ def address():
 
 def _ask(content, system=None):
     """(text, cost in dollars or None) of the model's finished answer to one user message, or None. One overall
-    limit, MODEL_TIMEOUT_S, for the whole call: the package's own retries and a slowly dripping stream too."""
+    limit, MODEL_TIMEOUT_S, for the whole call: asking again and a slowly dripping answer too."""
     config = settings.load_config()
     name, base = config.get("model"), address()
     if not (isinstance(name, str) and name):
@@ -54,53 +56,61 @@ def _ask(content, system=None):
     if not base:
         print("model     no connection to the model")
         return None
-    if settings.MODEL_LIB not in sys.path:
-        sys.path.append(settings.MODEL_LIB)
-    try:
-        import anthropic                       # only here, so the rest of the agent runs without it
-    except ImportError:
-        print(f"model     the anthropic package is not in {settings.MODEL_LIB}")
-        return None
-    deadline, got = time.monotonic() + settings.MODEL_TIMEOUT_S, {}
+    messages = [{"role": "system", "content": system}] if system else []
+    body = json.dumps({"model": name, "max_tokens": 4000,      # its thinking counts towards this
+                       "messages": messages + [{"role": "user", "content": content}]}).encode()
+    got = {}
 
     def call():
         try:
-            client = anthropic.Anthropic(base_url=base, api_key="sprites", timeout=settings.MODEL_TIMEOUT_S)
-            more = {"system": system} if system else {}
-            with client.messages.stream(model=name, max_tokens=4000, output_config={"effort": "low"},
-                                        messages=[{"role": "user", "content": content}], **more) as stream:
-                for _ in stream:
-                    if time.monotonic() > deadline:      # a stream that drips never ends by itself
-                        return
-                got["message"] = stream.get_final_message()
-        except Exception as e:                 # also an answer that isn't JSON, which isn't the package's error
-            got["error"] = type(e).__name__
+            answer = _post(base + "/v1/chat/completions", body)
+            choice = answer["choices"][0]
+            got["stop"] = str(choice["finish_reason"])
+            if got["stop"] == "stop":                 # length, content_filter and the rest: no explanation
+                got["answer"] = choice["message"]["content"].strip(), _usd(answer.get("usage"), config)
+        except Exception as e:                 # also an answer that isn't JSON, or an odd one
+            got["error"] = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
 
     thread = threading.Thread(target=call, daemon=True)   # daemon: a call that hangs never holds up the exit
     thread.start()
     thread.join(settings.MODEL_TIMEOUT_S)
-    message = got.get("message")
-    if message is None:
+    if "answer" in got:
+        return got["answer"]
+    if "error" not in got and got.get("stop"):
+        print(f"model     stopped: {got['stop']}")
+    else:
         print(f"model     no answer: {got.get('error', 'out of time')}")
-        return None
-    if message.stop_reason != "end_turn":      # refusal, max_tokens and the rest: no explanation
-        print(f"model     stopped: {message.stop_reason}")
-        return None
-    return "".join(b.text for b in message.content if b.type == "text").strip(), _usd(message.usage, config)
+    return None
+
+
+def _post(url, body):
+    """The JSON answer to BODY. Fly's connection adds the key. Asked again after WAITS_S if it may pass."""
+    request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    for wait in (*WAITS_S, None):
+        try:
+            with urllib.request.urlopen(request, timeout=settings.MODEL_TIMEOUT_S) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                if wait is None or not (e.code == 429 or e.code >= 500):
+                    raise
+        time.sleep(wait)
 
 
 def _usd(usage, config):
-    """The cost from the usage and config.json's prices per million tokens, or None without prices."""
-    prices = config.get("usd_in"), config.get("usd_out")
-    if not all(type(p) in (int, float) for p in prices):
+    """The cost from the usage and config.json's prices per million tokens, or None without both."""
+    usage = usage if isinstance(usage, dict) else {}
+    counts, prices = ([d.get(k) for k in keys] for d, keys in
+                      ((usage, ("prompt_tokens", "completion_tokens")), (config, ("usd_in", "usd_out"))))
+    if not all(type(n) in (int, float) for n in counts + prices):
         return None
-    return (usage.input_tokens * prices[0] + usage.output_tokens * prices[1]) / 1e6
+    return (counts[0] * prices[0] + counts[1] * prices[1]) / 1e6
 
 
 def acceptable(text, facts):
     """True for a text the page may show: up to 60 words that can be encoded, no number that isn't a whole number
     in the facts (24 isn't in 240) and none in words, no path, address, / \\ @ _, and not the model's name from
-    config.json or its first word. False if config.json can't be read."""
+    config.json or the first word of its parts (maker/family-9). False if config.json can't be read."""
     if not isinstance(text, str) or not text.strip() or len(text.split()) > MAX_WORDS:
         return False
     try:
@@ -108,7 +118,7 @@ def acceptable(text, facts):
         name = settings.load_config().get("model")
     except (UnicodeEncodeError, OSError, ValueError, AttributeError):    # half an emoji, or an odd config.json
         return False
-    names = [name, re.split(r"[\W_]", name)[0]] if isinstance(name, str) else []
+    names = [name, *(re.split(r"[\W_]", part)[0] for part in name.split("/"))] if isinstance(name, str) else []
     if (re.search(r"[/\\@_]", text) or ADDRESS.search(text) or NUMBER_WORD.search(text)
             or any(re.search(rf"\b{re.escape(n)}\b", text, re.I) for n in names if n)):
         return False

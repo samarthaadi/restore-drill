@@ -1,6 +1,5 @@
-"""Slice 5: the model explains a bad night in plain words; code decides the verdict. With the real anthropic package
-(in .tools/lib) against a fake model in this process, found through the small Box's gateway list, so nothing
-costs money."""
+"""Slice 5: the model explains a bad night in plain words; code decides the verdict. Against a
+fake model in this process, found through the small Box's gateway list, so nothing costs money."""
 import contextlib
 import copy
 import html
@@ -19,8 +18,8 @@ from agent import ledger, model, night, web
 from common import settings
 from tests import helpers, test_walk_back, test_web
 
-LIB = os.path.join(helpers.ROOT, ".tools", "lib")
-ASK = "/anthropic"                      # where the fake connection leads; the package adds /v1/messages
+ASK = "/model"                          # where the fake connection leads; model.py adds the rest
+CHAT = ASK + "/v1/chat/completions"
 LIMIT = "3"                             # the overall limit in these tests, in seconds
 SLACK = 4                               # how much longer than the limit a call may take before the test says no
 NOW = test_web.NOW
@@ -42,14 +41,7 @@ FACTS = {"verdict": "broken", "reason": "restore_failed",
          "checks": [{"label": label, "status": status} for label, status in
                     zip(LABELS, ["pass", "pass", "fail"] + ["not_checked"] * 5)],
          "notes_expected": 240, "notes_restored": 0, "error": ERROR, "backup_age_hours": 3}
-ALLOWED = {"model", "max_tokens", "messages", "system", "output_config", "stream", "thinking", "metadata"}
-
-
-def need_the_package(test):
-    """Fails, never skips, if the real package isn't where the tests look for it."""
-    test.assertTrue(os.path.isdir(os.path.join(LIB, "anthropic-2.25.0.dist-info")),
-                    f"the anthropic package 2.25.0 is not in {LIB}. Install it with the Python that tests/run.sh "
-                    "uses: python3 -m pip install --target .tools/lib anthropic==2.25.0")
+ALLOWED = {"model", "max_tokens", "messages"}
 
 
 def configure(**change):
@@ -60,7 +52,7 @@ def configure(**change):
 
 def connect(box, fake):
     """Adds the model's connection to the small Box's gateway list, as Fly lists a connected one. Gives the entry."""
-    entry = {"upstream_host": "api.anthropic.com", "gateway_base_url": fake.url + ASK}
+    entry = {"upstream_host": "integrate.api.nvidia.com", "gateway_base_url": fake.url + ASK}
     box.connections.append(entry)
     return entry
 
@@ -100,64 +92,34 @@ def no_backup_night(**change):
 
 # The fake model: each answer is a function of (the request handler, the stop event).
 
-def _events(text, stop, usage, thinking):
-    events = [{"type": "message_start",
-               "message": {"id": "msg_test", "type": "message", "role": "assistant", "model": "test-model",
-                           "content": [], "stop_reason": None, "stop_sequence": None,
-                           "usage": {"input_tokens": usage[0], "output_tokens": 1}}}]
-    index = 0
-    if thinking:                       # as the API streams a thinking summary; its number must not count
-        events += [{"type": "content_block_start", "index": 0,
-                    "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
-                   {"type": "content_block_delta", "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": "Counting 999 things first."}},
-                   {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2ln"}},
-                   {"type": "content_block_stop", "index": 0}]
-        index = 1
-    if text is not None:               # in two parts, as a stream gives it
-        half = len(text) // 2
-        events += [{"type": "content_block_start", "index": index, "content_block": {"type": "text", "text": ""}},
-                   {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text[:half]}},
-                   {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": text[half:]}},
-                   {"type": "content_block_stop", "index": index}]
-    delta = {"stop_reason": stop, "stop_sequence": None}
-    if stop == "refusal":
-        delta["stop_details"] = {"type": "refusal", "category": None, "explanation": None}
-    events += [{"type": "message_delta", "delta": delta, "usage": {"output_tokens": usage[1]}},
-               {"type": "message_stop"}]
-    return events
-
-
-def _sse(events):
-    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
-
-
-def _stream_headers(h):
-    h.send_response(200)
-    h.send_header("Content-Type", "text/event-stream")
+def _body(h, code, body, **headers):
+    h.send_response(code)
+    for name, value in {"Content-Type": "application/json", "Content-Length": str(len(body)), **headers}.items():
+        h.send_header(name, value)
     h.end_headers()
+    h.wfile.write(body)
 
 
-def say(text, stop="end_turn", usage=(1000, 500), thinking=True):
-    """A whole streamed answer."""
-    def answer(h, stopped):
-        _stream_headers(h)
-        h.wfile.write(_sse(_events(text, stop, usage, thinking)))
-    return answer
+def say(text, stop="stop", usage=(1000, 500), thinking=True):
+    """A whole answer. THINKING: with the model's reasoning beside the text; its number must not count."""
+    message = {"role": "assistant", "content": text}
+    if thinking:
+        message["reasoning_content"] = "Counting 999 things first."
+    body = {"id": "test", "object": "chat.completion", "model": "test-model",
+            "choices": [{"index": 0, "message": message, "finish_reason": stop}],
+            "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1]}}
+    return lambda h, stopped: _body(h, 200, json.dumps(body).encode())
 
 
-def status(code, retry_after="0"):
+def odd_usage(usage):
+    """A good answer with a usage nobody can count."""
+    body = {"choices": [{"message": {"content": TWO}, "finish_reason": "stop"}], "usage": usage}
+    return lambda h, stopped: _body(h, 200, json.dumps(body).encode())
+
+
+def status(code):
     """An error answer, as the API gives it."""
-    def answer(h, stopped):
-        kind = {429: "rate_limit_error", 529: "overloaded_error"}.get(code, "api_error")
-        body = json.dumps({"type": "error", "error": {"type": kind, "message": "a test error"}}).encode()
-        h.send_response(code)
-        h.send_header("Content-Type", "application/json")
-        h.send_header("retry-after", retry_after)
-        h.send_header("Content-Length", str(len(body)))
-        h.end_headers()
-        h.wfile.write(body)
-    return answer
+    return lambda h, stopped: _body(h, code, b'{"status": %d, "title": "a test error"}' % code)
 
 
 def hang(h, stopped):
@@ -166,16 +128,15 @@ def hang(h, stopped):
 
 
 def drip(h, stopped):
-    """Starts a stream, then sends a ping every 0.2 s for ever: no single read ever waits long."""
-    _stream_headers(h)
-    h.wfile.write(_sse(_events(None, "end_turn", (1000, 1), False)[:1]))
+    """Starts an answer, then sends a space every 0.2 s for ever: no single read ever waits long."""
+    h.send_response(200)
+    h.end_headers()
     while not stopped.wait(0.2):
-        h.wfile.write(b'event: ping\ndata: {"type": "ping"}\n\n')
+        h.wfile.write(b" ")
 
 
 def garbage(h, stopped):
-    _stream_headers(h)
-    h.wfile.write(b"event: message_start\ndata: {this is not json\n\n")
+    _body(h, 200, b"{this is not json")
 
 
 class FakeModel:
@@ -218,20 +179,23 @@ class FakeModel:
         answer(h, self.stopped)
 
 
+def text_of(body, role):
+    """The text of the one message with this role."""
+    [text] = [m["content"] for m in body["messages"] if m["role"] == role]
+    return text
+
+
 def user_text(body):
-    """The text of the one user message."""
-    content = body["messages"][0]["content"]
-    return content if isinstance(content, str) else "".join(b["text"] for b in content if b.get("type") == "text")
+    return text_of(body, "user")
 
 
 def system_text(body):
-    system = body.get("system") or ""
-    return system if isinstance(system, str) else "".join(b["text"] for b in system if b.get("type") == "text")
+    return text_of(body, "system")
 
 
 def child_env(**values):
-    """The environment for a fresh Python: no RD_ settings or package path from this one, then VALUES."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("RD_") and k != "PYTHONPATH"}
+    """The environment for a fresh Python: no RD_ settings from this one, then VALUES."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RD_")}
     return {**env, **values}
 
 
@@ -239,8 +203,7 @@ class ModelCase(unittest.TestCase):
     """explain() and its friends against the fake model."""
 
     def setUp(self):
-        need_the_package(self)
-        helpers.use(self, {"RD_BASE": helpers.workdir(self), "RD_MODEL_LIB": LIB, "RD_MODEL_TIMEOUT_S": LIMIT})
+        helpers.use(self, {"RD_BASE": helpers.workdir(self), "RD_MODEL_TIMEOUT_S": LIMIT})
         self.box = helpers.SmallBox(self)
         self.fake = FakeModel(self)
         self.entry = connect(self.box, self.fake)
@@ -259,36 +222,6 @@ class ModelCase(unittest.TestCase):
         self.assertIsNone(self.explain(*answers))
         self.assertLess(self.seconds, float(LIMIT) + SLACK)
         self.assertEqual(bool(self.fake.requests), asked, self.fake.requests)
-
-    def child(self, code, lib=LIB):
-        """CODE in a fresh Python without site-packages, as on the agent before the package is installed."""
-        env = child_env(RD_BASE=settings.BASE, RD_GATEWAY_URL=settings.GATEWAY_URL, RD_MODEL_LIB=lib,
-                        RD_MODEL_TIMEOUT_S=LIMIT)
-        return subprocess.run([sys.executable, "-S", "-c", code], cwd=helpers.ROOT, env=env, capture_output=True,
-                              text=True, timeout=60)
-
-
-class InToolsLib(unittest.TestCase):
-    def test_in_tools_lib(self):
-        need_the_package(self)
-
-
-class Package(ModelCase):
-    def test_the_agent_runs_without_the_package(self):
-        done = self.child("from agent import ledger, model, night, web; print('ok')", lib=helpers.workdir(self))
-        self.assertEqual((done.returncode, done.stdout.strip()), (0, "ok"), done.stderr)
-
-    def test_imported_only_when_needed(self):
-        done = self.child("import sys; from agent import ledger, model, night, web; print('anthropic' in sys.modules)")
-        self.assertEqual((done.returncode, done.stdout.strip()), (0, "False"), done.stderr)
-
-    def test_no_package_in_a_fresh_process(self):
-        code = ("import json, sys; from agent import model; "
-                f"print(json.dumps(model.explain({FACTS!r})))")
-        done = self.child(code, lib=helpers.workdir(self))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertEqual(done.stdout.strip().splitlines()[-1], "null")
-        self.assertEqual(self.fake.requests, [])
 
 
 class Address(ModelCase):
@@ -344,6 +277,11 @@ class Answer(ModelCase):
         self.assertEqual(self.explain(say(TWO, thinking=True))["text"], TWO)     # its 999 is not checked either
         self.assertEqual(self.explain(say(NUMBERED, thinking=False))["text"], NUMBERED)
 
+    def test_no_usage(self):
+        for usage in (None, {}, {"prompt_tokens": "x", "completion_tokens": 5}):
+            with self.subTest(usage):
+                self.assertEqual(self.explain(odd_usage(usage)), {"text": TWO, "usd": None})
+
 
 class Request(ModelCase):
     def asked(self):
@@ -351,31 +289,18 @@ class Request(ModelCase):
         [request] = self.fake.requests
         return request
 
-    def test_path_and_placeholder_key(self):
+    def test_path_and_no_key(self):
         request = self.asked()
-        self.assertEqual(request["path"], ASK + "/v1/messages")          # no second /v1
-        self.assertEqual(request["headers"].get("authorization"), "Bearer sprites")   # how 2.25.0 sends a key
-        self.assertNotIn("x-api-key", request["headers"])              # the placeholder is the only key sent
-
-    def test_the_environment_changes_nothing(self):
-        with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-not-this-one",
-                                          "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{helpers.free_port()}"}):
-            request = self.asked()
-        self.assertEqual((request["path"], request["headers"].get("authorization")),
-                         (ASK + "/v1/messages", "Bearer sprites"))
+        self.assertEqual(request["path"], CHAT)
+        self.assertEqual(request["headers"].get("content-type"), "application/json")
+        for name in ("authorization", "x-api-key"):                    # Fly's connection adds the key
+            self.assertNotIn(name, request["headers"])
 
     def test_settings(self):
         body = self.asked()["body"]
-        self.assertEqual((body["max_tokens"], body["output_config"], body.get("stream")), (4000, {"effort": "low"}, True))
-
-    def test_nothing_the_api_refuses(self):
-        body = self.asked()["body"]
-        self.assertLessEqual(set(body), ALLOWED)
-        for name in ("temperature", "top_p", "top_k", "tool_choice", "tools"):
-            self.assertNotIn(name, body)
-        self.assertIn(body.get("thinking", {"type": "adaptive"}).get("type"), ("adaptive",))   # never switched off
-        self.assertNotIn("budget_tokens", json.dumps(body.get("thinking")))
-        self.assertEqual([m["role"] for m in body["messages"]], ["user"])     # no answer started for the model
+        self.assertEqual(set(body), ALLOWED)
+        self.assertEqual(body["max_tokens"], 4000)
+        self.assertEqual([m["role"] for m in body["messages"]], ["system", "user"])   # no answer started for the model
 
     def test_model_name_from_config(self):
         self.assertEqual(self.asked()["body"]["model"], "test-model")
@@ -398,9 +323,6 @@ class Limit(ModelCase):
     def test_drips(self):
         self.assert_unavailable(drip)
 
-    def test_429_with_a_long_wait(self):
-        self.assert_unavailable(status(429, retry_after="30"))           # the package would wait; the limit doesn't
-
     def test_connection_refused(self):
         self.entry["gateway_base_url"] = f"http://127.0.0.1:{helpers.free_port()}{ASK}"
         self.assertIsNone(self.explain())
@@ -412,17 +334,31 @@ class Errors(ModelCase):
         self.assert_unavailable(status(429))
 
     def test_5xx(self):
-        for code in (500, 502, 529):
+        for code in (500, 502, 503):
             with self.subTest(code):
                 self.assert_unavailable(status(code))
 
     def test_429_once_then_an_answer(self):
-        result = self.explain(status(429), say(TWO))                     # the package tries again by itself
+        result = self.explain(status(429), say(TWO))
         self.assertEqual(result["text"], TWO)
         self.assertEqual(len(self.fake.requests), 2)
 
+    def test_other_errors_are_not_tried_again(self):
+        for code in (400, 401, 404):
+            with self.subTest(code):
+                self.fake.requests.clear()
+                self.assert_unavailable(status(code), say(TWO))
+                self.assertEqual(len(self.fake.requests), 1)
+
     def test_garbage(self):
         self.assert_unavailable(garbage)
+
+    def test_odd_answers(self):
+        for body in (b"[]", b"5", b"{}", b'{"choices": []}', b'{"choices": [5]}',
+                     b'{"choices": [{"finish_reason": "stop", "message": null}]}',
+                     b'{"choices": [{"finish_reason": "stop", "message": {"content": 5}}]}'):
+            with self.subTest(body):
+                self.assert_unavailable(lambda h, stopped: _body(h, 200, body))
 
     def test_odd_facts(self):
         self.assertIsNone(self.explain(facts={"verdict": "broken", "odd": {1, 2}}))     # can't be sent: no raise
@@ -430,13 +366,13 @@ class Errors(ModelCase):
 
 class Refused(ModelCase):
     def test_refusal(self):
-        self.assert_unavailable(say(TWO, stop="refusal"))
+        self.assert_unavailable(say(TWO, stop="content_filter"))
 
     def test_max_tokens(self):
-        self.assert_unavailable(say(TWO, stop="max_tokens"))
+        self.assert_unavailable(say(TWO, stop="length"))
 
     def test_other_stop_reasons(self):
-        for stop in ("pause_turn", "tool_use", "stop_sequence"):
+        for stop in ("tool_calls", "function_call", None):
             with self.subTest(stop):
                 self.assert_unavailable(say(TWO, stop=stop))
 
@@ -467,6 +403,10 @@ class Refused(ModelCase):
             with self.subTest(text):
                 self.assert_unavailable(say(TWO + text))
         self.assertEqual(self.explain(say(TWO + " The tester saw it."))["text"], TWO + " The tester saw it.")
+        configure(model="maker/thinker-9-large")                       # the maker and the family, each by itself
+        for text in (" Thinker says so.", " Made by Maker.", " I am thinker-9-large."):
+            with self.subTest(text):
+                self.assert_unavailable(say(TWO + text))
 
     def test_numbers_in_words(self):
         for word in ("two", "Twelve", "fifteen", "TWENTY", "twenty-five", "ninety", "hundred", "thousand", "million",
@@ -500,14 +440,10 @@ class Nothing(ModelCase):
                 configure(**change)
                 self.assert_unavailable(asked=False)
 
-    def test_no_package(self):
-        with mock.patch.dict(sys.modules, {"anthropic": None}):           # an import of it fails
-            self.assert_unavailable(asked=False)
-
 
 class Hello(ModelCase):
     def hello(self):
-        env = child_env(RD_BASE=settings.BASE, RD_GATEWAY_URL=settings.GATEWAY_URL, RD_MODEL_LIB=LIB,
+        env = child_env(RD_BASE=settings.BASE, RD_GATEWAY_URL=settings.GATEWAY_URL,
                         RD_MODEL_TIMEOUT_S=LIMIT)
         return subprocess.run([sys.executable, "-m", "agent.model", "hello"], cwd=helpers.ROOT, env=env,
                               capture_output=True, text=True, timeout=60)
@@ -519,8 +455,7 @@ class Hello(ModelCase):
         self.assertIn("Hello from the test.", done.stdout)
         self.assertIn("0.0105", done.stdout)                               # dollars, from usage and the prices
         [request] = self.fake.requests
-        self.assertLessEqual(set(request["body"]), ALLOWED)
-        self.assertNotIn("temperature", request["body"])
+        self.assertEqual(set(request["body"]), ALLOWED)
 
     def test_no_connection(self):
         self.box.connections.remove(self.entry)
@@ -656,12 +591,10 @@ class Told(ModelCase):
     def test_the_same_record_in_every_model_case(self):
         cases = [("normal", say(TWO), None), ("hangs", hang, None), ("drips", drip, None),
                  ("429", status(429), None), ("500", status(500), None),
-                 ("refusal", say(TWO, stop="refusal"), None), ("max_tokens", say(TWO, stop="max_tokens"), None),
+                 ("refusal", say(TWO, stop="content_filter"), None), ("max_tokens", say(TWO, stop="length"), None),
                  ("too long", say(" ".join(["word"] * 61)), None),
                  ("invented number", say(TWO + " It lost 250 notes."), None), ("empty", say(""), None),
                  ("no connection", say(TWO), lambda stack: self.box.connections.remove(self.entry)),
-                 ("no package", say(TWO),
-                  lambda stack: stack.enter_context(mock.patch.dict(sys.modules, {"anthropic": None}))),
                  ("no model name", say(TWO), lambda stack: configure(model=""))]
         results = {}
         for name, answer, change in cases:
@@ -902,9 +835,8 @@ class WholeStory(test_walk_back.Nights):
     """A cut-off backup on the real bench, explained; then the same night with the connection gone."""
 
     def setUp(self):
-        need_the_package(self)
         super().setUp()
-        helpers.use(self, {"RD_MODEL_LIB": LIB, "RD_MODEL_TIMEOUT_S": LIMIT})
+        helpers.use(self, {"RD_MODEL_TIMEOUT_S": LIMIT})
         self.fake = FakeModel(self)
         self.entry = connect(self.box, self.fake)
         configure()
