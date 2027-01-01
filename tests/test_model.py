@@ -92,14 +92,6 @@ def no_backup_night(**change):
 
 # The fake model: each answer is a function of (the request handler, the stop event).
 
-def _body(h, code, body, **headers):
-    h.send_response(code)
-    for name, value in {"Content-Type": "application/json", "Content-Length": str(len(body)), **headers}.items():
-        h.send_header(name, value)
-    h.end_headers()
-    h.wfile.write(body)
-
-
 def say(text, stop="stop", usage=(1000, 500), thinking=True):
     """A whole answer. THINKING: with the model's reasoning beside the text; its number must not count."""
     message = {"role": "assistant", "content": text}
@@ -108,18 +100,18 @@ def say(text, stop="stop", usage=(1000, 500), thinking=True):
     body = {"id": "test", "object": "chat.completion", "model": "test-model",
             "choices": [{"index": 0, "message": message, "finish_reason": stop}],
             "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1]}}
-    return lambda h, stopped: _body(h, 200, json.dumps(body).encode())
+    return lambda h, stopped: h.send(200, json.dumps(body).encode())
 
 
 def odd_usage(usage):
     """A good answer with a usage nobody can count."""
     body = {"choices": [{"message": {"content": TWO}, "finish_reason": "stop"}], "usage": usage}
-    return lambda h, stopped: _body(h, 200, json.dumps(body).encode())
+    return lambda h, stopped: h.send(200, json.dumps(body).encode())
 
 
 def status(code):
     """An error answer, as the API gives it."""
-    return lambda h, stopped: _body(h, code, b'{"status": %d, "title": "a test error"}' % code)
+    return lambda h, stopped: h.send(code, b'{"status": %d, "title": "a test error"}' % code)
 
 
 def hang(h, stopped):
@@ -136,7 +128,7 @@ def drip(h, stopped):
 
 
 def garbage(h, stopped):
-    _body(h, 200, b"{this is not json")
+    h.send(200, b"{this is not json")
 
 
 class FakeModel:
@@ -358,7 +350,7 @@ class Errors(ModelCase):
                      b'{"choices": [{"finish_reason": "stop", "message": null}]}',
                      b'{"choices": [{"finish_reason": "stop", "message": {"content": 5}}]}'):
             with self.subTest(body):
-                self.assert_unavailable(lambda h, stopped: _body(h, 200, body))
+                self.assert_unavailable(lambda h, stopped: h.send(200, body))
 
     def test_odd_facts(self):
         self.assertIsNone(self.explain(facts={"verdict": "broken", "odd": {1, 2}}))     # can't be sent: no raise

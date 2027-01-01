@@ -153,7 +153,7 @@ def next_run(now, done_tonight):
     a verdict, then tomorrow's drill_at. Days and hours are the configured zone's."""
     config = settings.load_config()
     zone = _zone(config)
-    day, drill_at = now.astimezone(zone).date(), config.get("drill_at") or "05:00"
+    day, drill_at = now.astimezone(zone).date(), config.get("drill_at") or DEFAULT_CLOCKS["drill_at"]
     if now < _at(day, drill_at, zone):
         return _at(day, drill_at, zone)
     if not done_tonight and now < _at(day, settings.SECOND_CHANCE_AT, zone):
@@ -247,7 +247,7 @@ def _photos_open(run):
 EMPTIED = {"memo": "Notes and comments", "attachment": "Attachments", "user": "Accounts"}
 NO_NOTES, NO_ADMIN = "There are no notes.", "There is no active admin."
 # The tables whose rows and blank values are compared, and their names in the findings.
-WATCHED = {"attachment": "Attachments", "memo": "Notes and comments", "space": "Spaces", "user": "Accounts"}
+WATCHED = {**EMPTIED, "space": "Spaces"}
 # Blank in ordinary use, so never a finding. memo.content has its own rule, which leaves out notes with a photo.
 NORMALLY_BLANK = {"memo.space_id", "attachment.blob", "attachment.memo_id", "attachment.reference", "user.email",
                   "user.nickname", "user.avatar_url", "user.description", "space.description", "space.payload",
@@ -297,14 +297,14 @@ def _name(name):
     return name if re.fullmatch(NAME, name) else ANOTHER
 
 
-def _share(part, whole):
-    """PART of WHOLE, exactly; 0 for a table with no rows."""
-    return fractions.Fraction(part, whole) if whole else fractions.Fraction(0)
-
-
 def _percent(part, whole):
-    """PART of WHOLE in whole percent, half up."""
-    return math.floor(_share(part, whole) * 100 + fractions.Fraction(1, 2))
+    """PART of WHOLE in percent, exactly; 0 for a table with no rows."""
+    return fractions.Fraction(100 * part, whole) if whole else fractions.Fraction(0)
+
+
+def _rounded(percent):
+    """PERCENT as a whole number, half up."""
+    return math.floor(percent + fractions.Fraction(1, 2))
 
 
 def compare(old, new):
@@ -315,12 +315,10 @@ def compare(old, new):
     if not old:
         return found
     before, now = old["tables"], new["tables"]
-    was, now_facts = old["facts"], new["facts"]
-    rise = now_facts["empty_notes"] - was["empty_notes"]
-    points = (_share(now_facts["empty_notes"], now_facts["notes"]) - _share(was["empty_notes"], was["notes"])) * 100
-    if rise > settings.EMPTY_NOTES and points > settings.EMPTY_NOTES_PERCENT:
-        found.append(f"Note text: {_percent(was['empty_notes'], was['notes'])}% blank before, "
-                     f"{_percent(now_facts['empty_notes'], now_facts['notes'])}% now.")
+    a, b = old["facts"], new["facts"]
+    was, share = (_percent(f["empty_notes"], f["notes"]) for f in (a, b))
+    if b["empty_notes"] - a["empty_notes"] > settings.EMPTY_NOTES and share - was > settings.EMPTY_NOTES_PERCENT:
+        found.append(f"Note text: {_rounded(was)}% blank before, {_rounded(share)}% now.")
     watched = [t for t in sorted(WATCHED) if t in before and t in now]
     for table in watched:
         a, b = before[table]["rows"], now[table]["rows"]
@@ -337,10 +335,9 @@ def compare(old, new):
             if f"{table}.{column}" in NORMALLY_BLANK or not new_column or new_column["type"] != old_column["type"]:
                 continue
             x, y = old_column["blank"], new_column["blank"]
-            rise = (_share(y, b["rows"]) - _share(x, a["rows"])) * 100
-            if rise > settings.BLANK_POINTS and y - x >= settings.BLANK_ROWS:
-                found.append(f"Blank values in {table}.{_name(column)}: {_percent(x, a['rows'])}% before, "
-                             f"{_percent(y, b['rows'])}% now.")
+            was, share = _percent(x, a["rows"]), _percent(y, b["rows"])
+            if share - was > settings.BLANK_POINTS and y - x >= settings.BLANK_ROWS:
+                found.append(f"Blank values in {table}.{_name(column)}: {_rounded(was)}% before, {_rounded(share)}% now.")
     found += [f"Table {_name(t)} is missing." for t in sorted(before) if t not in now]
     if set(now) - set(before):
         found.append(f"New tables: {len(set(now) - set(before))}.")

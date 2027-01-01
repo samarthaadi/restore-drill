@@ -1738,6 +1738,4 @@ class WithoutJavaScript(unittest.TestCase):
                       "The drill is overdue", "Broken. The newest backup does not restore.", EXPLAINED, "How it works",
                       "See the code on GitHub", "The notes are sample notes, made for this demo."):
             self.assertIn(words, seen)
-        for e in dom.all:
-            if e["tag"] in ("h1", "h2", "h3") and not dom.hidden(e):
-                self.assertTrue(dom.text(e), e["attrs"])
+        Shown.assert_headings_say_something(self, dom)

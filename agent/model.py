@@ -65,21 +65,19 @@ def _ask(content, system=None):
         try:
             answer = _post(base + "/v1/chat/completions", body)
             choice = answer["choices"][0]
-            got["stop"] = str(choice["finish_reason"])
-            if got["stop"] == "stop":                 # length, content_filter and the rest: no explanation
+            if choice["finish_reason"] == "stop":
                 got["answer"] = choice["message"]["content"].strip(), _usd(answer.get("usage"), config)
+            else:                              # length, content_filter and the rest: no explanation
+                got["why"] = f"stopped: {choice['finish_reason']}"
         except Exception as e:                 # also an answer that isn't JSON, or an odd one
-            got["error"] = f"{type(e).__name__} {getattr(e, 'code', '')}".strip()
+            got["why"] = f"no answer: {type(e).__name__} {getattr(e, 'code', '')}".strip()
 
     thread = threading.Thread(target=call, daemon=True)   # daemon: a call that hangs never holds up the exit
     thread.start()
     thread.join(settings.MODEL_TIMEOUT_S)
     if "answer" in got:
         return got["answer"]
-    if "error" not in got and got.get("stop"):
-        print(f"model     stopped: {got['stop']}")
-    else:
-        print(f"model     no answer: {got.get('error', 'out of time')}")
+    print(f"model     {got.get('why', 'no answer: out of time')}")
     return None
 
 
@@ -100,11 +98,11 @@ def _post(url, body):
 def _usd(usage, config):
     """The cost from the usage and config.json's prices per million tokens, or None without both."""
     usage = usage if isinstance(usage, dict) else {}
-    counts, prices = ([d.get(k) for k in keys] for d, keys in
-                      ((usage, ("prompt_tokens", "completion_tokens")), (config, ("usd_in", "usd_out"))))
-    if not all(type(n) in (int, float) for n in counts + prices):
+    numbers = [usage.get("prompt_tokens"), usage.get("completion_tokens"), config.get("usd_in"), config.get("usd_out")]
+    if not all(type(n) in (int, float) for n in numbers):
         return None
-    return (counts[0] * prices[0] + counts[1] * prices[1]) / 1e6
+    tokens_in, tokens_out, usd_in, usd_out = numbers
+    return (tokens_in * usd_in + tokens_out * usd_out) / 1e6
 
 
 def acceptable(text, facts):

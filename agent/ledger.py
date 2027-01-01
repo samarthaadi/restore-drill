@@ -10,7 +10,6 @@ from common import box, recipe, settings
 
 KINDS = ("wipe_check", "nightly", "second_chance", "manual", "rehearsal", "gate")
 SCHEDULED = ("nightly", "second_chance")          # the kinds the clock starts
-RECORD_NAME = settings.RECORD_NAME                # shared with ops/demo.py, which has no agent/ on demo-app
 
 
 def _folder():
@@ -57,7 +56,7 @@ def _records():
     """(file name, record) of every readable run, newest first."""
     folder = _folder()
     names = os.listdir(folder) if os.path.isdir(folder) else []
-    for name in sorted((n for n in names if RECORD_NAME.match(n)), key=_order, reverse=True):
+    for name in sorted((n for n in names if settings.RECORD_NAME.match(n)), key=settings.record_order, reverse=True):
         try:
             with open(os.path.join(folder, name)) as f:
                 run = json.load(f)
@@ -117,10 +116,12 @@ def nights(limit=30):
             continue
         said = run.get("verdict") if run.get("verdict") in verdict.FIRST_WORDS else None
         night = verdict.due(started)
+        if night not in found and len(found) == limit:
+            break                              # newest first, so every night still to come is older
         held = found.get(night)
         if held is None or (held["verdict"] in (None, "not_tested") and said not in (None, "not_tested")):
             found[night] = {"time": run["started_at"], "verdict": said, "kind": run["kind"]}
-    return [found[night] for night in sorted(found, reverse=True)][:limit]
+    return [found[night] for night in sorted(found, reverse=True)]
 
 
 OVERDUE_S = 26 * 3600
@@ -166,9 +167,6 @@ def mark_interrupted():
             run["headline"] = verdict.headline(run)
             settings.write_json(os.path.join(_folder(), name), run)     # its own file, whatever its run_id says
             print(f"interrupted  run {name[:-5]} was left running; it is Not tested")
-
-
-_order = settings.record_order
 
 
 def markdown(run):
@@ -227,7 +225,7 @@ class ReportProblem(Exception):
 def _send_report(run):
     """Adds reports/<run_id>.md to Box; a second try finds its own file. Never replaces. Raises BoxUnavailable or
     BoxSignin if Box can't be used, ReportProblem for anything else."""
-    if not isinstance(run.get("run_id"), str) or not RECORD_NAME.match(f"{run['run_id']}.json"):
+    if not isinstance(run.get("run_id"), str) or not settings.RECORD_NAME.match(f"{run['run_id']}.json"):
         raise ReportProblem("the run's ID can't be read")
     try:
         reports = box.folder("reports", box.folder(settings.BOX_ROOT, "0"))
@@ -275,11 +273,9 @@ def last_good():
     LastGoodUnreadable if the newest can't be read, BoxUnavailable or BoxSignin if Box can't be used."""
     from agent import night                    # here: night reads the ledger
     try:
-        folder = box.find_folder(settings.BOX_ROOT, "last-good")
-        names = [e for e in box.items(folder) if e["type"] == "file" and RECORD_NAME.match(e["name"])] if folder else []
-        if not names:
+        newest = box.newest_last_good()
+        if newest is None:
             return None
-        newest = max(names, key=lambda e: _order(e["name"]))
         size, sha1 = newest.get("size"), newest.get("sha1")
         if not (type(size) is int and size >= 0 and isinstance(sha1, str)):
             raise box.BoxError(f"Box's entry for {newest['name']} could not be read")

@@ -202,6 +202,13 @@ def backups():
     return sorted(found, key=lambda b: b.backup_id, reverse=True)
 
 
+def newest_last_good():
+    """Box's entry of the newest record in last-good/, or None if there is none. Reading never makes a folder."""
+    folder = find_folder(settings.BOX_ROOT, "last-good")
+    records = [e for e in items(folder) if e["type"] == "file" and settings.RECORD_NAME.match(e["name"])] if folder else []
+    return max(records, key=lambda e: settings.record_order(e["name"]), default=None)
+
+
 def _multipart(attributes, data):
     """The body and headers of an upload: the part attributes before the part file."""
     boundary = secrets.token_hex(16)

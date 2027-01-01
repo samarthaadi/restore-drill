@@ -6,7 +6,6 @@ import datetime as dt
 import io
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -75,10 +74,10 @@ class Emptied(unittest.TestCase):
 class LooksWrong(test_walk_back.Nights):
     """Shared by the drills of slices 3 and 6. No tests of its own, so none runs twice."""
 
-    def emptied(self, sql, days=0):
+    def emptied(self, sql, days=0, user="postgres"):
         """A backup of the notes app after SQL went over it, as it would be made that night."""
         db, _ = helpers.memos_db(self)
-        helpers.sql(sql, db)
+        helpers.sql(sql, db, user=user)
         work = helpers.workdir(self)
         manifest = backup.make(work, db)
         helpers.sql(f"DROP DATABASE {db} WITH (FORCE)")
@@ -685,12 +684,7 @@ class LooksWrongNight(LooksWrong):
     def test_a_stray_table_and_a_dropped_column_then_an_ordinary_night(self):
         known = self.add(1)
         self.prove(known)
-        db, _ = helpers.memos_db(self)
-        helpers.sql("CREATE TABLE heliotrope_ledger (x int); ALTER TABLE memo DROP COLUMN pinned", db, user="memos")
-        work = helpers.workdir(self)
-        manifest = backup.make(work, db)
-        helpers.sql(f"DROP DATABASE {db} WITH (FORCE)")
-        self.add(0, source=(work, manifest))
+        self.emptied("CREATE TABLE heliotrope_ledger (x int); ALTER TABLE memo DROP COLUMN pinned", user="memos")
         run = self.drilled()
         self.assert_looks_wrong(run, ["New tables: 1.", "Column memo.pinned is missing."])
         self.assertEqual(self.proven(run), known["backup_id"])

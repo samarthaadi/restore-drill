@@ -75,7 +75,7 @@ class Night(unittest.TestCase):
     def runs(self):
         folder = os.path.join(settings.BASE, "runs")
         runs = []
-        for name in sorted(os.listdir(folder), key=ledger._order):          # oldest first, as the ledger counts
+        for name in sorted(os.listdir(folder), key=settings.record_order):      # oldest first, as the ledger counts
             with open(os.path.join(folder, name)) as f:
                 runs.append(json.load(f))
         return runs

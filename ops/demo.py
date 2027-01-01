@@ -120,7 +120,7 @@ def blank_notes():
     only looks wrong. PLANTED.txt says so. The live app is only read; the copy is dropped whatever happens."""
     with backup.lock(), settings.Awake(), tempfile.TemporaryDirectory() as work:     # a backup: never in a restore
         try:
-            _drop(BLANK_DB)                                  # left by a run that was killed
+            restore_service._drop(BLANK_DB)                  # left by a run that was killed
             try:
                 live = os.path.join(work, "live.dump")
                 pg.snapshot_dump(pg.env(settings.MEMOS_DB, "memos"), live)
@@ -132,7 +132,7 @@ def blank_notes():
                                                  "every note was blanked in a scratch copy of the database, and that "
                                                  "copy was backed up. The live app was not changed.\n")
             finally:
-                _drop(BLANK_DB)
+                restore_service._drop(BLANK_DB)
         except (pg.PgError, box.BoxError, OSError, ValueError) as e:
             print(f"STOP: {e}")
             return 1
@@ -142,20 +142,13 @@ def blank_notes():
     return 0
 
 
-def _drop(db):
-    pg.psql(pg.env("postgres", "postgres"), 'DROP DATABASE IF EXISTS :"db" WITH (FORCE);', db=db)
-
-
 def _last_good():
     """True if the Restore button could use the newest last-good record in Box: it has all a restore needs, and
     the backup's folder holds the files with its proven hashes."""
     try:
-        folder = box.find_folder(settings.BOX_ROOT, "last-good")
-        names = [e for e in box.items(folder) if e["type"] == "file"
-                 and settings.RECORD_NAME.match(e["name"])] if folder else []
-        if not names:
+        newest = box.newest_last_good()
+        if newest is None:
             return False
-        newest = max(names, key=lambda e: settings.record_order(e["name"]))    # as ledger.last_good()
         record = json.loads(box.download(newest["id"], newest["size"], newest["sha1"]))
         request = {"backup_id": record["backup_id"], "dump_sha256": record["dump_sha256"],   # as the agent asks
                    "files_sha256": record["files_sha256"], "recipe": record.get("recipe", recipe.DEFAULT),

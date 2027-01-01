@@ -93,7 +93,7 @@
 <h2 id="checks-title" hidden>What we checked</h2>
 <ul class="findings" id="findings"></ul>
 <ul id="checks"></ul>
-<p id="photos" hidden></p>
+<p id="photos"></p>
 <p class="small" id="stages"></p>
 <p class="small" id="report"{{report_hidden}}>Report not saved yet.</p>
 <h2 id="nights-title" hidden>Nights it ran by itself</h2>
@@ -198,9 +198,7 @@
     $("checks-title").hidden = !(s.checks || []).length;
     list("findings", s.findings, (f) => [[f]]);
     list("checks", s.checks, (c) => [[c.label], [WORDS[c.status] || "no result", WORDS[c.status] ? c.status : "error"]]);
-    const photos = number(s.photos_found) && number(s.photos_expected);
-    $("photos").hidden = !photos;
-    $("photos").textContent = photos ?
+    $("photos").textContent = number(s.photos_found) && number(s.photos_expected) ?
       `${s.photos_found} of ${s.photos_expected} photo files are in the backup and undamaged. Not opened in the app.` : "";
     const stages = (s.stages || []).filter((t) => number(t.seconds));
     $("stages").textContent = stages.length ?
