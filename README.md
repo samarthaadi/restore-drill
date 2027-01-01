@@ -31,6 +31,7 @@ Drills started by hand on real backups, 1 January 2027 (UTC):
 
 - The app holds 240 notes and 20 photos: a dump of 38,395 bytes and photos of 5,025 bytes. The notes are sample notes written by `ops/demo.py seed`.
 - A whole drill takes 10 to 17 seconds when the newest backup is good, about 5 of them for the wipe.
+- On 1 January 2027 at 16:51:56 UTC a drill opened the app itself on the offline computer for the first time. It showed 240 of 240 notes. Getting the data back took 1.9 s, starting the app included.
 - Without touching Box, we also rehearsed: no backup arrived, Box down, a test computer with open internet, and a wipe that didn't happen. Each gave the right words.
 - The owner pressed Restore on the live app twice: once after we deleted every note and photo on purpose, once after we deleted the whole database on purpose. Both times 240 of 240 notes and 20 of 20 photo files came back identical, in 6.8 s and 6.7 s, with the app down for 4.1 s of it. A note written after the backup was gone, as the page had said. A backup file with a wrong hash, sent on purpose, was refused, and the live app wasn't touched.
 - One drill used 20.5 CPU seconds and 0.008 GiB-hours, about $0.0004 at Fly's list prices, not counting storage and the backup job.
