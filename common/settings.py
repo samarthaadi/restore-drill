@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -76,7 +77,7 @@ GROW_PERCENT = int(_get("GROW_PERCENT", "50"))            # and this share of th
 BLANK_ROWS = int(_get("BLANK_ROWS", "5"))                 # a column's blank values: at least this many more
 BLANK_POINTS = int(_get("BLANK_POINTS", "5"))             # and a share higher by more than these points
 EMPTY_NOTES = int(_get("EMPTY_NOTES", "5"))               # notes with no text: more than this many more
-EMPTY_NOTES_PERCENT = int(_get("EMPTY_NOTES_PERCENT", "5"))   # and more than this share of the notes now
+EMPTY_NOTES_PERCENT = int(_get("EMPTY_NOTES_PERCENT", "5"))   # and a share of the notes higher by more than these points
 
 # The model, through Fly's connection. Its name and prices are in config.json, never here.
 MODEL_TIMEOUT_S = float(_get("MODEL_TIMEOUT_S", "110"))         # the whole call: tries again and a slow answer too
@@ -98,6 +99,15 @@ def unstamp(text):
     if not isinstance(text, str) or len(text) != 18:
         raise ValueError(f"not a time stamp: {text!r}")
     return datetime.datetime.strptime(text, "%Y-%m-%dT%H%M%SZ").replace(tzinfo=datetime.timezone.utc)
+
+
+RECORD_NAME = re.compile(r"^(\d{4}-\d\d-\d\dT\d{6})Z(?:-(\d+))?\.json$")     # a run's record; anything else isn't ours
+
+
+def record_order(name):
+    """2027-01-01T050002Z-10.json comes after 2027-01-01T050002Z-2.json, and that after 2027-01-01T050002Z.json."""
+    stamp, n = RECORD_NAME.match(name).groups()
+    return stamp, int(n or 1)
 
 
 def config_path():

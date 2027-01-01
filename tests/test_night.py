@@ -68,9 +68,9 @@ class Night(unittest.TestCase):
         return sent
 
     def taken_words(self):
-        """When this test's backup was taken, as the headline says it: 1 Jan 02:00."""
+        """When this test's backup was taken, as the headline says it: 1 Jan, 02:00 UTC."""
         at = settings.unstamp(self.manifest["backup_id"])
-        return f"{at.day} {at:%b} {at:%H:%M}"
+        return f"{at.day} {at:%b}, {at:%H:%M} UTC"
 
     def runs(self):
         folder = os.path.join(settings.BASE, "runs")

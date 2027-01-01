@@ -1,9 +1,13 @@
+import concurrent.futures
 import datetime as dt
+import html.parser
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -19,7 +23,7 @@ FIELDS = {"headline", "verdict", "reason", "kind", "started_at", "finished_at", 
           "notes_restored", "photos_expected", "photos_opened", "usual_checks", "investigation", "nights",
           "next_run_at", "overdue", "report_saved",
           "photos_found"}                       # the contract's list, and nothing else; photos_found from slice 4
-SECRETS = ("owner", "10.0.0.5", "sprite.internal", "conn_", "heliotrope-ledger", "memos.dump", "restored-5f0c9a1e",
+SECRETS = ("owner-kim", "10.0.0.5", "sprite.internal", "conn_", "heliotrope-ledger", "memos.dump", "restored-5f0c9a1e",
            "9f2c41d07a1b", "Traceback", "2027-01-01T050002Z", "a1b2c3d", "note text", "@example.com")
 
 
@@ -51,7 +55,7 @@ def record(**change):
 
 def leaky():
     """A record with private things in every place they could hide."""
-    run = record(error="Traceback at 10.0.0.5", account="owner", checkpoint="v7", reason="ok", planted="no_wipe")
+    run = record(error="Traceback at 10.0.0.5", account="owner-kim", checkpoint="v7", reason="ok", planted="no_wipe")
     attempt = run["attempts"][0]
     attempt["data_dir"] = "/home/sprite/restored-5f0c9a1e"
     attempt["wipe"]["instance"] = "9f2c41d07a1b"
@@ -146,7 +150,7 @@ class View(unittest.TestCase):
         view = web.public_view(self.broken(), NOW)
         self.assertLessEqual(set(view), FIELDS)
         self.assertEqual(view["headline"], "Broken. The newest backup does not restore. The newest one that works is from "
-                                           "31 Dec 02:00.")
+                                           "31 Dec, 02:00 UTC.")
         self.assertEqual(view["checks"], [{"label": "The database restores", "status": "fail"}])    # the newest one's
         self.assertEqual((view["notes_expected"], view["notes_restored"]), (240, 0))
         self.assertEqual(view["loss_text"], "If the app broke now, you'd lose at most 28 hours.")
@@ -1197,3 +1201,543 @@ class Schedules(Ops):
         self.env_file(TZ_NAME="")
         self.assertNotEqual(self.ops("create.sh", "schedules"), 0)
         self.assertEqual([c for c in self.calls() if "create" in c], [])
+
+
+# Slice 7: the page as a browser shows it, from headless Chrome (helpers.chrome).
+CONFIG = {"timezone": "UTC", "backup_at": "02:00", "drill_at": "05:00"}
+SERVING = threading.Lock()              # settings.BASE and settings.now are set for one request at a time
+ORDER = ("brand", "intro", "overdue", "planted", "when", "headline", "loss", "newest", "compare", "sub", "explanation",
+         "checks-title", "findings", "checks", "photos", "stages", "report", "nights-title", "nights", "next", "how",
+         "code")                        # decision 3, from the top
+FRAME = """<!DOCTYPE html><html><body>
+<iframe src="/" style="width:320px;height:700px;border:0"></iframe>
+<iframe src="/" style="width:390px;height:700px;border:0"></iframe>
+<p id="widths"></p>
+<script>
+  onload = () => setTimeout(() => {
+    document.getElementById("widths").textContent = JSON.stringify([...document.querySelectorAll("iframe")].map(
+      (f) => [f.clientWidth, f.contentDocument.documentElement.scrollWidth,
+              f.contentDocument.getElementById("headline").textContent]));
+  }, 1000);
+</script></body></html>"""
+EXPLAINED = "The file stops partway through your notes, so the database can't finish loading."
+
+
+USUAL_CHROMES = ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",      # as in tests/run.sh
+                 "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome",
+                 "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser")
+
+
+class Dom(html.parser.HTMLParser):
+    """The page as Chrome left it: each element's tag, attributes, parent and children."""
+    VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+
+    def __init__(self, text):
+        super().__init__(convert_charrefs=True)
+        self.root = self.at = {"tag": "#root", "attrs": {}, "kids": [], "parent": None}
+        self.all = []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        element = {"tag": tag, "attrs": dict(attrs), "kids": [], "parent": self.at}
+        self.at["kids"].append(element)
+        self.all.append(element)
+        if tag not in self.VOID:
+            self.at = element
+
+    def handle_endtag(self, tag):
+        node = self.at
+        while node is not self.root and node["tag"] != tag:
+            node = node["parent"]
+        if node is not self.root:
+            self.at = node["parent"]
+
+    def handle_data(self, data):
+        self.at["kids"].append(data)
+
+    def find(self, id):
+        found = [e for e in self.all if e["attrs"].get("id") == id]
+        if len(found) != 1:
+            raise AssertionError(f"{len(found)} elements with the ID {id}")
+        return found[0]
+
+    def hidden(self, element):
+        while element is not None:
+            if "hidden" in element["attrs"] or element["tag"] in ("head", "script", "style"):
+                return True
+            element = element["parent"]
+        return False
+
+    def text(self, element):
+        """What a reader sees of ELEMENT, spaces squeezed: nothing if it is hidden."""
+        def walk(node):
+            if isinstance(node, str):
+                return node
+            if "hidden" in node["attrs"] or node["tag"] in ("head", "script", "style"):
+                return " "
+            return " ".join(walk(k) for k in node["kids"])
+        return "" if self.hidden(element) else " ".join(walk(element).split())
+
+    def shown(self, id):
+        return self.text(self.find(id))
+
+    def visible(self):
+        return self.text(self.root)
+
+
+def _folder(test, *runs, config=CONFIG):
+    """A folder for one state: config.json and these runs."""
+    base = helpers.workdir(test)
+    with mock.patch.object(settings, "BASE", base):
+        settings.write_json(settings.config_path(), config)
+        for run in runs:
+            ledger.save(run)
+    return base
+
+
+def _server(test, base=None, mode="public", state=None, now=NOW):
+    """The real page, on BASE's records at NOW, or with STATE as its /api/state. /frame holds it twice, 320 and 390 px
+    wide."""
+    base = base or _folder(test)
+    with mock.patch.object(settings, "BASE", base):
+        real = web.handler(mode)
+
+    class Handler(real):
+        def do_GET(self):
+            if self.path == "/frame":
+                return self._send(200, FRAME, {"Content-Type": "text/html; charset=utf-8"})
+            if state is not None and self.path == "/api/state":
+                return self._answer(200, state)
+            with SERVING, mock.patch.object(settings, "BASE", base), mock.patch.object(settings, "now", return_value=now):
+                super().do_GET()
+
+        def log_message(self, *args):
+            pass
+    return f"http://127.0.0.1:{helpers.serve(test, Handler).server_port}"
+
+
+def _shown(urls, env=None):
+    """{name: Dom} of each URL in Chrome, four at a time."""
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        pages = dict(zip(urls, pool.map(lambda url: helpers.chrome(url, env), urls.values())))
+    return {name: Dom(page) for name, page in pages.items()}
+
+
+def _state(base, now=NOW):
+    """The /api/state of BASE's records at NOW, worked out here."""
+    with mock.patch.object(settings, "BASE", base), mock.patch.object(settings, "now", return_value=now):
+        return web.state()
+
+
+def good(**change):
+    """A night that ran by itself, with the usual checks and the photo files."""
+    run = record(**{"kind": "nightly", "recover_seconds": 1.7, **change})
+    run["attempts"][0]["usual_check"] = {"list_exit": 0}
+    run["attempts"][0]["checks"][5] = check("photo_files", "pass", expected=20, actual=20)
+    return run
+
+
+def looks_wrong(**change):
+    run = good(**{"verdict": "looks_wrong", "reason": "looks_wrong", "recover_seconds": None,
+                  "findings": ["Note text: 0% blank before, 92% now."], **change})
+    run["attempts"][0]["checks"][7] = check("looks_like_last_proven", "fail")
+    return run
+
+
+def broken(**change):
+    return View.broken(None, **change)
+
+
+class Browser(unittest.TestCase):
+    def test_chrome(self):
+        made = []
+
+        def mkdtemp(real=tempfile.mkdtemp):
+            made.append(real())
+            return made[-1]
+
+        class Page(helpers.Quiet):
+            def do_GET(self):
+                self.send(200, b'<p id="a">before</p><script>fetch("/x").then(() => '
+                               b'document.getElementById("a").textContent = "after")</script>')
+        url = f"http://127.0.0.1:{helpers.serve(self, Page).server_port}/"
+        with mock.patch.object(helpers.tempfile, "mkdtemp", mkdtemp):
+            self.assertEqual(Dom(helpers.chrome(url)).shown("a"), "after")      # the DOM once the script ran
+        self.assertEqual(len(made), 1)
+        self.assertFalse(os.path.exists(made[0]))                               # the fresh profile is removed
+
+    def test_chrome_fails_clearly(self):
+        """On an error or a timeout, the Chrome started here is ended with everything it started, and the error
+        ends with what it said last."""
+        folder = helpers.workdir(self)
+        for how, end, timeout in (("error", "exit 3", 30), ("timeout", "sleep 30", 2)):
+            with self.subTest(how=how):
+                left = os.path.join(folder, how)
+                fake = helpers.fake(folder, f"chrome-{how}", f"sleep 30 > /dev/null 2>&1 &\necho $! > {left}\n"
+                                    f"echo 'early words' >&2\necho 'the last words' >&2\n{end}")
+                with mock.patch.dict(os.environ, {"RD_TEST_CHROME": fake}):
+                    with self.assertRaises(AssertionError) as raised:
+                        helpers.chrome("http://127.0.0.1:9/", timeout=timeout)
+                self.assertTrue(str(raised.exception).rstrip().endswith("the last words"), raised.exception)
+                with open(left) as f:
+                    child = int(f.read())
+                for _ in range(50):                                              # the child it started is gone too
+                    if subprocess.run(["ps", "-p", str(child), "-o", "stat="], capture_output=True,
+                                      text=True).stdout.strip() in ("", "Z"):
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail(f"{how}: the child {child} is still running")
+
+    def test_run_sh_finds_chrome(self):
+        self.assertTrue(os.access(os.environ.get("RD_TEST_CHROME", ""), os.X_OK))
+        root = helpers.workdir(self)
+        for folder in ("tests", ".tools"):
+            os.makedirs(os.path.join(root, folder))
+        shutil.copy(os.path.join(helpers.ROOT, "tests", "run.sh"), os.path.join(root, "tests", "run.sh"))
+        helpers.fake(os.path.join(root, ".tools"), "memos", "echo 26.11.3")
+        with open(os.path.join(root, "probe.py"), "w") as f:
+            f.write('import os\nprint("chrome=" + os.environ["RD_TEST_CHROME"])\n')
+        mine = helpers.fake(root, "my-chrome", "exit 0")
+        usual = any(os.path.isfile(c) and os.access(c, os.X_OK) for c in USUAL_CHROMES)
+        for given, found in ((mine, mine), (os.path.join(root, "nothing"), None)):
+            env = {**os.environ, "RD_TEST_CHROME": given}
+            done = subprocess.run(["bash", os.path.join(root, "tests", "run.sh"), "probe"], env=env, capture_output=True,
+                                  text=True, timeout=60)
+            said = re.search(r"^chrome=(.*)$", done.stdout, re.M)
+            if found or usual:
+                self.assertIsNotNone(said, done.stdout + done.stderr)
+            if found:
+                self.assertEqual(said[1], found)                                 # the one given comes first
+            elif usual:
+                self.assertNotEqual(said[1], given)                              # else one in the usual places
+                self.assertTrue(os.access(said[1], os.X_OK), said[1])
+            else:                                                                # Chrome only through RD_TEST_CHROME
+                self.assertIsNone(said, done.stdout)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("STOP: Chrome was not found", done.stderr)
+
+
+class Shown(unittest.TestCase):
+    """What a visitor sees once the page's script ran."""
+
+    def assert_order(self, dom):
+        """The shown parts are in the order of decision 3."""
+        at = {e["attrs"].get("id"): i for i, e in enumerate(dom.all)}
+        self.assertEqual(sorted(ORDER, key=lambda id: at[id]), list(ORDER))
+
+    def assert_headings_say_something(self, dom):
+        for e in dom.all:
+            if e["tag"] in ("h1", "h2", "h3") and not dom.hidden(e):
+                self.assertTrue(dom.text(e), e["attrs"])
+
+    def test_no_runs(self):
+        dom = _shown({"none": _server(self)})["none"]
+        self.assertEqual(dom.shown("headline"), "Nothing has been tested yet.")
+        self.assertEqual(dom.shown("brand"), "Restore Drill")
+        self.assertEqual(dom.find("brand")["tag"], "p")
+        self.assertTrue(dom.shown("intro").startswith("Every night, this takes the newest backup of a notes app, "))
+        self.assertTrue(dom.shown("how").startswith("How it works"))
+        self.assert_headings_say_something(dom)
+        for id in ("compare", "when", "loss", "newest", "sub", "checks-title", "nights-title", "explanation"):
+            self.assertEqual(dom.shown(id), "", id)
+        self.assertNotIn("Latest drill", dom.visible())
+        self.assertEqual(dom.shown("next"), "Next drill: 1 Jan 2027, 06:07 UTC.")
+        self.assert_order(dom)
+
+    def test_a_drill_is_running(self):
+        running = {"run_id": "2027-01-01T060000Z", "state": "running", "verdict": None, "reason": None,
+                   "started_at": "2027-01-01T06:00:00Z", "finished_at": None, "headline": None}
+        doms = _shown({"after": _server(self, _folder(self, record(), record(**running))),
+                       "only": _server(self, _folder(self, record(**running)))})
+        self.assertEqual(doms["after"].shown("headline"), "Recoverable. Photos not opened.")
+        self.assertEqual(doms["after"].shown("when"), "Latest drill: 1 Jan 2027, 05:00 UTC, started by hand.")
+        self.assertEqual(doms["only"].shown("headline"), "Nothing has been tested yet.")
+
+    def test_the_five_verdicts(self):
+        runs = {"recoverable": good(), "plain": record(), "looks_wrong": looks_wrong(), "broken": broken(),
+                "no_backup": record(verdict="no_backup", reason="none_arrived", attempts=[], backup_id=None,
+                                    recover_seconds=None),
+                "not_tested": record(verdict="not_tested", reason="box_unavailable", attempts=[], backup_id=None,
+                                     recover_seconds=None, last_proven={"unreadable": True})}
+        doms = _shown({name: _server(self, _folder(self, run)) for name, run in runs.items()})
+        expected = {   # headline, class, loss, last good backup, the columns' second half or #sub
+            "recoverable": ("Recoverable. Photos not opened.", "pass", "If the app broke now, you'd lose at most 4 hours.",
+                            "The last good backup is from 1 Jan 2027, 02:00 UTC.",
+                            "Recoverable. 240 notes expected, 240 came back. Restored in 1.7 seconds.", ""),
+            "plain": ("Recoverable. Photos not opened.", "pass", "If the app broke now, you'd lose at most 4 hours.",
+                      "The last good backup is from 1 Jan 2027, 02:00 UTC.", None,
+                      "Restored in 1.6 seconds. 240 of 240 notes came back."),
+            "looks_wrong": ("Restores, but looks wrong. It does not look like the last good backup.", "fail",
+                            "If the app broke now, you'd lose at most 4 hours.",
+                            "Restore uses the backup from 1 Jan 2027, 02:00 UTC.",
+                            "Restores, but looks wrong. 240 notes expected, 240 came back.", ""),
+            "broken": ("Broken. The newest backup does not restore. The newest one that works is from 31 Dec, 02:00 UTC.",
+                       "fail", "If the app broke now, you'd lose at most 28 hours.",
+                       "The last good backup is from 31 Dec 2026, 02:00 UTC.",
+                       "Broken. 240 notes expected, 0 came back.", ""),
+            "no_backup": ("No backup arrived.", "fail", "If the app broke now, you'd lose at most 4 hours.",
+                          "The last good backup is from 1 Jan 2027, 02:00 UTC.", None, ""),
+            "not_tested": ("Not tested. Box could not be reached.", "error",
+                           "The record of the last good backup could not be read.", "", None, "")}
+        for name, (headline, kind, loss, newest, found, sub) in expected.items():
+            with self.subTest(name):
+                dom = doms[name]
+                self.assertEqual(dom.shown("headline"), headline)
+                self.assertEqual(dom.find("headline")["attrs"].get("class"), kind)
+                self.assertEqual(dom.shown("loss"), loss)
+                self.assertEqual(dom.visible().count(loss), 1)                  # never said twice
+                self.assertEqual(dom.shown("newest"), newest)
+                self.assertEqual(dom.shown("sub"), sub)
+                if found is None:
+                    self.assertEqual(dom.shown("compare"), "")
+                else:
+                    self.assertEqual(dom.shown("compare"),
+                                     "What the usual checks said The backup job said finished File in Box yes "
+                                     "Quick look (pg_restore --list) fine What we found when we restored it " + found)
+                self.assert_order(dom)
+                self.assert_headings_say_something(dom)
+        self.assertEqual(doms["recoverable"].shown("checks-title"), "What we checked")
+        self.assertIn("Row counts match yes", doms["recoverable"].shown("checks"))
+        self.assertEqual(doms["recoverable"].shown("photos"),
+                         "20 of 20 photo files are in the backup and undamaged. Not opened in the app.")
+        self.assertEqual(doms["recoverable"].shown("stages"),
+                         "How long each step took: download 0.5 s · wipe 3.1 s · restore 0.4 s · photos 0.1 s · "
+                         "checks 0.6 s")
+        self.assertEqual(doms["broken"].shown("checks"), "The database restores no")
+        self.assertEqual(doms["looks_wrong"].shown("findings"), "Note text: 0% blank before, 92% now.")
+        self.assertEqual(doms["recoverable"].shown("findings"), "")
+        for name in ("no_backup", "not_tested"):
+            self.assertEqual(doms[name].shown("checks-title"), "", name)       # no checks: no heading
+        self.assertEqual(doms["recoverable"].shown("nights-title"), "Nights it ran by itself")
+        self.assertEqual(doms["recoverable"].shown("nights"), "1 Jan 2027, 05:00 UTC Recoverable. Photos not opened.")
+        self.assertEqual(doms["recoverable"].shown("next"), "Next drill: 2 Jan 2027, 05:00 UTC.")
+        self.assertEqual(doms["plain"].shown("nights-title"), "")                 # started by hand: not a night
+
+    def test_planted_overdue_explanation_report_and_the_last_good_backup(self):
+        late = NOW + dt.timedelta(hours=26)
+        runs = {"planted": good(planted="cut_off"), "plain": good(),
+                "explained": broken(explanation={"text": EXPLAINED}),
+                "unavailable": broken(explanation={"text": None}), "none": broken(explanation=None),
+                "report": good(report_saved=False),
+                "never": record(verdict="not_tested", reason="wipe_not_proven", last_proven=None),
+                "gone": record(verdict="not_tested", reason="wipe_not_proven", last_proven={"unusable": True})}
+        urls = {name: _server(self, _folder(self, run)) for name, run in runs.items()}
+        doms = _shown({**urls, "overdue": _server(self, _folder(self, good()), now=late)})
+        self.assertEqual(doms["planted"].shown("planted"), "Planted by us for the demo")
+        self.assertEqual(doms["plain"].shown("planted"), "")
+        self.assertEqual(doms["overdue"].shown("overdue"),
+                         "The drill is overdue: no scheduled drill has run for more than a day.")
+        self.assertEqual(doms["plain"].shown("overdue"), "")
+        self.assertEqual(doms["explained"].shown("explanation"),
+                         EXPLAINED + " Written by an AI model. Code decided the verdict.")
+        self.assertEqual(doms["unavailable"].shown("explanation"), "Explanation unavailable.")
+        self.assertEqual(doms["none"].shown("explanation"), "")
+        self.assertEqual(doms["report"].shown("report"), "Report not saved yet.")
+        self.assertEqual(doms["plain"].shown("report"), "")
+        for name, loss in (("never", "No backup has been proven yet."),
+                           ("gone", "The last good backup is gone from Box or damaged there.")):
+            self.assertEqual((doms[name].shown("loss"), doms[name].shown("newest")), (loss, ""), name)
+            self.assertEqual(doms[name].visible().count(loss), 1, name)
+        for dom in doms.values():
+            self.assert_order(dom)
+
+    def test_who_started_it_times_and_seconds(self):
+        base = _folder(self, good())
+        nameless = {**_state(base), "kind": None}
+        urls = {kind: _server(self, _folder(self, good(kind=kind))) for kind in ("manual", "nightly", "second_chance")}
+        at = lambda t: {"run_id": t.replace(":", "")[:-3] + "02Z", "started_at": t[:-3] + "02Z", "finished_at": t[:-3] + "49Z"}
+        late = {kind: _server(self, _folder(self, good(kind=kind, **at("2026-12-31T21:40:00Z"))))
+                for kind in ("nightly", "second_chance")}                        # scheduled kinds, started by hand
+        later = dt.datetime(2027, 1, 1, 6, 7, 49, tzinfo=dt.timezone.utc)
+        urls |= {"late_nightly": late["nightly"], "late_second_chance": late["second_chance"],
+                 "second_at_0607": _server(self, _folder(self, good(kind="second_chance", **at("2027-01-01T06:07:00Z"))),
+                                           now=later)}
+        urls |= {"nameless": _server(self, state=nameless), "fast": _server(self, _folder(self, good(recover_seconds=0.04))),
+                 "fast_sub": _server(self, _folder(self, record(recover_seconds=0.04))),
+                 "unmeasured": _server(self, _folder(self, good(recover_seconds=None)))}
+        doms = _shown(urls)
+        for kind, end in (("manual", ", started by hand."), ("nightly", ", ran by itself."),
+                          ("second_chance", ", ran by itself, second try of the night."), ("nameless", ".")):
+            self.assertEqual(doms[kind].shown("when"), "Latest drill: 1 Jan 2027, 05:00 UTC" + end, kind)
+        for name in ("late_nightly", "late_second_chance"):
+            self.assertEqual(doms[name].shown("when"), "Latest drill: 31 Dec 2026, 21:40 UTC.", name)
+        self.assertEqual(doms["second_at_0607"].shown("when"),
+                         "Latest drill: 1 Jan 2027, 06:07 UTC, ran by itself, second try of the night.")
+        self.assertIn("Restored in under 0.1 seconds.", doms["fast"].shown("compare"))
+        self.assertEqual(doms["fast_sub"].shown("sub"), "Restored in under 0.1 seconds. 240 of 240 notes came back.")
+        self.assertNotIn("Restored", doms["unmeasured"].visible())
+        self.assertIn("240 notes expected, 240 came back.", doms["unmeasured"].shown("compare"))
+        far = _shown({"zone": urls["nightly"]}, {"TZ": "Pacific/Auckland", "LANG": "de_DE.UTF-8"})["zone"]
+        for id in ("when", "newest", "nights", "next"):                          # UTC whatever the visitor's zone
+            self.assertEqual(far.shown(id), doms["nightly"].shown(id), id)
+        self.assertEqual(broken()["last_proven"]["taken_at"], "2026-12-31T02:00:03Z")
+
+    def test_what_is_not_measured_is_not_shown(self):
+        columns = _state(_folder(self, good()))
+        plain = {**columns, "usual_checks": []}
+        gone = {"notes_expected": ("notes expected", "notes came back"), "notes_restored": ("notes expected", "came back"),
+                "photos_expected": ("photo files",), "photos_found": ("photo files",), "recover_seconds": ("Restored",),
+                "finished_at": ("Latest drill",), "stages": ("How long each step took",), "next_run_at": ("Next drill",)}
+        urls = {}
+        for field in gone:
+            for name, state in (("columns", columns), ("plain", plain)):
+                urls[(field, name, "null")] = _server(self, state={**state, field: None})
+                urls[(field, name, "missing")] = _server(self, state={k: v for k, v in state.items() if k != field})
+        urls[("stages", "columns", "empty")] = _server(self, state={**columns, "stages": []})
+        for (field, name, how), dom in _shown(urls).items():
+            with self.subTest(field=field, name=name, how=how):
+                seen = dom.visible()
+                for word in ("null", "undefined", "NaN", "[object"):
+                    self.assertNotIn(word, seen)
+                for words in gone[field]:
+                    self.assertNotIn(words, seen)
+                self.assertNotRegex(seen, r"\s[.,:]|[:,]\s*[.,·]|\(\s*\)|\b(?:of|from|in|at)\.")   # no half sentence
+                self.assertEqual(dom.shown("headline"), "Recoverable. Photos not opened.")
+
+    def test_values_from_the_state_are_only_text(self):
+        def bold(value):
+            if isinstance(value, str):
+                return f"<b>{value}</b>"
+            if isinstance(value, list):
+                return [bold(v) for v in value]
+            if isinstance(value, dict):
+                return {k: bold(v) for k, v in value.items()}
+            return value
+        state = _state(_folder(self, looks_wrong(explanation={"text": EXPLAINED})))
+        self.assertTrue(state["explanation"] and state["findings"] and state["nights"])
+        dom = _shown({"bold": _server(self, state=bold(state))})["bold"]
+        self.assertEqual([e for e in dom.all if e["tag"] == "b"], [])
+        for id in ("headline", "loss", "explanation-text", "findings", "checks", "usual"):
+            self.assertIn("<b>", dom.shown(id), id)
+
+    def test_no_sideways_scrolling(self):
+        name = "a" * 63                                          # the longest name a finding may hold
+        nights = [{"time": "2027-01-28T06:07:01Z", "verdict": "bad", "kind": "second_chance"}] * 30
+        state = {**_state(_folder(self, looks_wrong())),
+                 "headline": "Not tested. The last good backup failed too, so the test machine is the likelier fault. "
+                             "We couldn't check older backups tonight.",
+                 "loss_text": "If the app broke now, you'd lose at most 10000 hours.",
+                 "findings": [f"Column {name}.{name} has another type.", f"Blank values in attachment.{name}: 100% "
+                              "before, 100% now.", "Notes and comments: 1000000000 in the last good backup, none now."],
+                 "explanation": {"text": " ".join(["Unrecognisable"] * 30 + ["photos"] * 30)},
+                 "checks": [{"label": label, "status": "error"} for label in web.LABELS.values()],
+                 "stages": [{"name": s, "seconds": 12345.6} for s, _ in web.STAGES], "nights": nights,
+                 "photos_found": 1000000, "photos_expected": 1000000, "notes_expected": 1000000000,
+                 "notes_restored": 1000000000, "report_saved": False, "overdue": True, "planted": True}
+        doms = _shown({mode: _server(self, mode=mode, state=state) + "/frame" for mode in ("public", "owner")})
+        for mode, dom in doms.items():
+            widths = json.loads(dom.shown("widths"))
+            self.assertEqual([w[0] for w in widths], [320, 390], mode)
+            for width, scrolled, headline in widths:
+                self.assertEqual(headline, state["headline"], (mode, width))    # the long state was shown
+                self.assertLessEqual(scrolled, width, (mode, width))
+
+    def test_the_owner_page(self):
+        base = _folder(self, broken(explanation={"text": EXPLAINED}))
+        doms = _shown({mode: _server(self, base, mode) for mode in ("public", "owner")})
+        owner, public = doms["owner"], doms["public"]
+        for id in ("restore-button", "drill-button", "type-name"):
+            self.assertFalse(owner.hidden(owner.find(id)), id)
+        for id in ORDER:
+            self.assertEqual(owner.shown(id), public.shown(id), id)                # everything above, as on the public one
+        self.assertTrue(public.shown("headline").startswith("Broken."))
+        self.assertEqual([e for e in public.all if e["tag"] in ("button", "input", "form")], [])
+        for dom in doms.values():
+            body = next(e for e in dom.all if e["tag"] == "body")
+            self.assertEqual({k["tag"] for k in body["kids"] if isinstance(k, dict)} - {"script"}, {"main"})
+
+
+class Looks(unittest.TestCase):
+    """The page's own HTML and CSS."""
+
+    def setUp(self):
+        with open(web.PAGE) as f:
+            self.page = f.read()
+        self.style = re.search(r"<style>(.*?)</style>", self.page, re.S)[1]
+
+    @staticmethod
+    def contrast(a, b):
+        def luminance(colour):
+            parts = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            r, g, b = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        light, dark = sorted((luminance(a), luminance(b)), reverse=True)
+        return (light + 0.05) / (dark + 0.05)
+
+    def test_contrast(self):
+        palette = {name: (light, dark) for name, light, dark in
+                   re.findall(r"--([\w-]+):\s*light-dark\((#[0-9a-f]{6}),\s*(#[0-9a-f]{6})\)", self.style)}
+        self.assertGreaterEqual(len(palette), 5)
+        self.assertEqual(len(re.findall(r"#[0-9a-fA-F]{3,8}\b", self.style)), 2 * len(palette))   # no other colour
+        for other in ("rgb", "hsl", "opacity", "filter"):
+            self.assertNotIn(other, self.style)
+
+        def colour(value):
+            found = re.fullmatch(r"var\(--([\w-]+)\)", value.strip())
+            self.assertIsNotNone(found, value)
+            return palette[found[1]]
+        checked = 0
+        for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", self.style):
+            rules = dict((k.strip(), v.strip()) for k, v in re.findall(r"([\w-]+)\s*:\s*([^;]+)", body))
+            if "color" not in rules:
+                continue
+            ground = rules.get("background") or rules.get("background-color") or "var(--bg)"
+            for side in (0, 1):
+                ratio = self.contrast(colour(rules["color"])[side], colour(ground)[side])
+                self.assertGreaterEqual(ratio, 4.5, (selector.strip(), ("light", "dark")[side]))
+            checked += 1
+        self.assertGreaterEqual(checked, 6)
+        self.assertRegex(self.style, r"body\s*\{[^}]*background:\s*var\(--bg\)")
+        self.assertRegex(self.style, r"color-scheme:\s*light dark")
+
+    def test_focus_and_structure(self):
+        focus = re.search(r"([^{}]*:focus-visible[^{}]*)\{([^}]*)\}", self.style)
+        self.assertIsNotNone(focus)
+        for element in ("a", "button", "input"):
+            self.assertRegex(focus[1], rf"(^|[\s,]){element}:focus-visible")
+        self.assertIn("outline", focus[2])
+        self.assertEqual(self.page.count("<main"), 1)
+        self.assertEqual(self.page.count("<h1"), 1)
+        self.assertIn('<html lang="en">', self.page)
+        self.assertIn('<meta name="viewport" content="width=device-width, initial-scale=1">', self.page)
+        for name in ('name="description"', 'property="og:title"', 'property="og:description"'):
+            self.assertRegex(self.page, rf'<meta {name} content="[^"{{}}]{{10,}}">')
+        self.assertNotIn("og:image", self.page)
+
+    def test_how_it_works(self):
+        with open(os.path.join(helpers.ROOT, "ops", "create.sh")) as f:
+            crons = dict(re.findall(r"make_schedule \S+ (\S+) '(\d+ \d+) \* \* \*'", f.read()))
+        at = {name: f"{int(cron.split()[1]):02d}:{int(cron.split()[0]):02d}" for name, cron in crons.items()}
+        self.assertEqual(set(at), {"backup", "nightly", "second-chance"})
+        how = re.search(r'<section id="how">(.*?)</section>', self.page, re.S)[1]
+        self.assertEqual(len(re.findall(r"<li>", how)), 4)
+        self.assertIn(f"At {at['backup']} UTC the app's own backup job sends the notes and photos to Box.", how)
+        self.assertIn(f"At {at['nightly']} UTC a second computer wipes a third one", how)
+        self.assertEqual(sorted(re.findall(r"\d\d:\d\d", how)), sorted([at["backup"], at["nightly"]]))
+        said = " ".join(how.split())
+        self.assertIn("Code checks that every table has as many rows as when the backup was made and that every photo "
+                      "file is unchanged, and decides the verdict.", said)                 # not every table's contents
+        self.assertIn("When we damage a backup on purpose, this page says “Planted by us”.", said)
+
+    def test_the_link_and_nothing_from_outside(self):
+        self.assertIn('<a id="code" href="https://github.com/samarthaadi/restore-drill">See the code on GitHub</a>',
+                      self.page)
+        self.assertEqual(re.findall(r"https?://[^\s\"'<>]+", self.page), ["https://github.com/samarthaadi/restore-drill"])
+        for loads in ("src=", "<link", "@import", "url(", "@font-face"):
+            self.assertNotIn(loads, self.page)
+
+
+class WithoutJavaScript(unittest.TestCase):
+    def test_decision_10(self):
+        base = _folder(self, broken(kind="nightly", planted="cut_off", explanation={"text": EXPLAINED}))
+        url = _server(self, base, now=NOW + dt.timedelta(hours=26))
+        dom = Dom(helpers.get(url + "/")[1].decode())                          # as sent: no script has run
+        seen = dom.visible()
+        for words in ("Restore Drill", "Every night, this takes the newest backup", "Planted by us for the demo",
+                      "The drill is overdue", "Broken. The newest backup does not restore.", EXPLAINED, "How it works",
+                      "See the code on GitHub", "The notes are sample notes, made for this demo."):
+            self.assertIn(words, seen)
+        for e in dom.all:
+            if e["tag"] in ("h1", "h2", "h3") and not dom.hidden(e):
+                self.assertTrue(dom.text(e), e["attrs"])

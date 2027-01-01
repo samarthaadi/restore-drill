@@ -405,6 +405,33 @@ class Nights(unittest.TestCase):
         self.add("second_chance", "2027-01-01T06:07:01", "not_tested")
         self.assertEqual([n["verdict"] for n in ledger.nights()], ["no_backup"])
 
+    def test_only_runs_started_near_drill_at(self):
+        # Slice 7: a scheduled kind started by hand (31 December, 21:40) is not a night
+        self.add("nightly", "2026-12-31T21:40:00", "recoverable")
+        self.add("nightly", "2027-01-01T04:59:59", "recoverable")           # one second before drill_at
+        self.add("nightly", "2027-01-02T05:00:00", "broken")                # exactly drill_at
+        self.add("second_chance", "2027-01-03T07:59:59", "looks_wrong")     # 2 h 59 min 59 s later
+        self.add("nightly", "2027-01-04T08:00:00", "recoverable")           # 3 h later
+        self.assertEqual([(n["time"], n["verdict"]) for n in ledger.nights()],
+                         [("2027-01-03T07:59:59Z", "looks_wrong"), ("2027-01-02T05:00:00Z", "broken")])
+
+    def test_near_drill_at_in_another_zone(self):
+        self.config(timezone="Pacific/Auckland")                 # 05:00 there is 16:00 UTC in January
+        self.add("nightly", "2027-01-01T15:59:59", "recoverable")
+        self.add("nightly", "2027-01-02T16:00:00", "broken")
+        self.add("nightly", "2027-01-03T18:59:59", "looks_wrong")
+        self.add("nightly", "2027-01-04T19:00:00", "recoverable")
+        self.add("nightly", "2027-01-05T05:00:00", "recoverable")           # 05:00 UTC, 18:00 there
+        self.assertEqual([(n["time"], n["verdict"]) for n in ledger.nights()],
+                         [("2027-01-03T18:59:59Z", "looks_wrong"), ("2027-01-02T16:00:00Z", "broken")])
+
+    def test_a_run_started_by_hand_does_not_replace_a_not_tested(self):
+        self.add("nightly", "2027-01-01T05:00:02", "not_tested")
+        self.add("nightly", "2027-01-01T21:40:00", "recoverable")           # the same night, from 02:00 to 02:00
+        self.assertEqual(ledger.nights(), [{"time": "2027-01-01T05:00:02Z", "verdict": "not_tested", "kind": "nightly"}])
+        self.assertFalse(ledger.overdue(utc("2027-01-02T07:00:03")))        # overdue still counts it, as before
+        self.assertTrue(ledger.overdue(utc("2027-01-02T23:40:00")))
+
     def test_nights_in_another_zone(self):
         self.config(timezone="Pacific/Auckland")                 # one night there spans two dates in UTC
         self.add("nightly", "2027-01-01T16:00:02", "not_tested")             # 05:00 on 2 January there

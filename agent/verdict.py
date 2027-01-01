@@ -130,15 +130,19 @@ def _zone(config):
     return zoneinfo.ZoneInfo(config.get("timezone") or "UTC")
 
 
-def due(now):
-    """The latest time at or before NOW when the backup should have run: backup_at in the configured zone."""
+DEFAULT_CLOCKS = {"backup_at": "02:00", "drill_at": "05:00"}
+
+
+def due(now, clock="backup_at"):
+    """The latest time at or before NOW when the backup should have run: backup_at in the configured zone. With
+    clock="drill_at", when the drill should have started."""
     if now.utcoffset() is None:
         raise ValueError("a time without a time zone")
     config = settings.load_config()
     zone = _zone(config)
     day = now.astimezone(zone).date()
     for back in (0, 1):
-        at = _at(day - datetime.timedelta(days=back), config.get("backup_at") or "02:00", zone)
+        at = _at(day - datetime.timedelta(days=back), config.get(clock) or DEFAULT_CLOCKS[clock], zone)
         if at <= now:
             return at
     raise AssertionError("unreachable")
@@ -205,7 +209,7 @@ def _walked(walk):
         return ""
     if walk.get("result") == "found":
         at = _when(walk.get("taken_at"))
-        return f" The newest one that works is from {at.day} {at:%b} {at:%H:%M}." if at else ""
+        return f" The newest one that works is from {at.day} {at:%b}, {at:%H:%M} UTC." if at else ""
     if walk.get("result") == "cut_short":
         return " We couldn't check older backups tonight."
     tried = walk.get("tried")
@@ -313,7 +317,8 @@ def compare(old, new):
     before, now = old["tables"], new["tables"]
     was, now_facts = old["facts"], new["facts"]
     rise = now_facts["empty_notes"] - was["empty_notes"]
-    if rise > settings.EMPTY_NOTES and rise * 100 > settings.EMPTY_NOTES_PERCENT * now_facts["notes"]:
+    points = (_share(now_facts["empty_notes"], now_facts["notes"]) - _share(was["empty_notes"], was["notes"])) * 100
+    if rise > settings.EMPTY_NOTES and points > settings.EMPTY_NOTES_PERCENT:
         found.append(f"Note text: {_percent(was['empty_notes'], was['notes'])}% blank before, "
                      f"{_percent(now_facts['empty_notes'], now_facts['notes'])}% now.")
     watched = [t for t in sorted(WATCHED) if t in before and t in now]

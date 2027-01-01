@@ -20,9 +20,9 @@ MORE_NOTES = ("INSERT INTO memo (uid, creator_id, content, visibility) SELECT 'm
 
 
 def day(text):
-    """1 Jan 02:00, as the headline says it."""
+    """1 Jan, 02:00 UTC, as the headline says it."""
     at = settings.unstamp(text)
-    return f"{at.day} {at:%b} {at:%H:%M}"
+    return f"{at.day} {at:%b}, {at:%H:%M} UTC"
 
 
 class Nights(test_night.Night):

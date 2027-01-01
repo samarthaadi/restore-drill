@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -69,6 +70,37 @@ def request(method, url, headers=None, timeout=5, data=None):
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
+
+
+def chrome(url, env=None, timeout=60):
+    """The DOM of the page at URL once its script ran, from headless Chrome (RD_TEST_CHROME, found by tests/run.sh)
+    with a fresh profile. ENV is added to Chrome's environment, for another time zone, say. On an error or a timeout,
+    the Chrome started here is ended with its whole process group (never another Chrome), and the error ends with
+    what it said last."""
+    profile = tempfile.mkdtemp()
+    try:
+        argv = [os.environ["RD_TEST_CHROME"], "--headless", "--dump-dom", "--virtual-time-budget=4000",
+                f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+                "--blink-settings=preferredColorScheme=1"]              # light, whatever the computer's setting
+        if os.geteuid() == 0:
+            argv.append("--no-sandbox")                                  # Chrome refuses root otherwise
+        p = subprocess.Popen(argv + [url], env={**os.environ, **(env or {})}, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)     # its own process group
+        try:
+            out, err = p.communicate(timeout=timeout)
+            if p.returncode == 0:
+                return out
+            failure = f"Chrome exited with {p.returncode}"
+        except subprocess.TimeoutExpired:
+            failure = f"Chrome took longer than {timeout} s"
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:                                       # all of it had ended already
+            pass
+        err = p.communicate()[1]
+        raise AssertionError(f"{failure}. It said last:\n{err[-2000:]}")
+    finally:
+        shutil.rmtree(profile, True)
 
 
 def closed_on_silence(port, wait_s=3):

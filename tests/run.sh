@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # tests/run.sh [test names]: every test (or the ones named), against a throwaway Postgres 17 that is removed afterwards.
 # Without names, every module runs on its own, six at a time, each with its own Postgres.
-# Uses the Memos in .tools/. As root, Postgres runs as the user postgres, because initdb refuses root.
+# Uses the Memos in .tools/ and Chrome (RD_TEST_CHROME, else the usual places). As root, Postgres runs as the user
+# postgres, because initdb refuses root.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,6 +34,13 @@ done
 [ -n "$py" ] || stop "Python 3.11 or later was not found"
 memos=$PWD/.tools/memos
 [ -x "$memos" ] && "$memos" --version | grep -q '^26\.11\.3' || stop "Memos 26.11.3 is not in .tools/"
+chrome=
+for c in "${RD_TEST_CHROME:-}" "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+         "/Applications/Chromium.app/Contents/MacOS/Chromium" /usr/bin/google-chrome /usr/bin/google-chrome-stable \
+         /usr/bin/chromium /usr/bin/chromium-browser; do
+  if [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ]; then chrome=$c; break; fi
+done
+[ -n "$chrome" ] || stop "Chrome was not found"
 
 tmp=$(mktemp -d)
 as_pg() { if [ "$(id -u)" = 0 ]; then runuser -u postgres -- "$@"; else "$@"; fi; }
@@ -45,6 +53,6 @@ as_pg "$bin/initdb" -D "$tmp/data" -U postgres --auth=trust --encoding=UTF8 --lo
 as_pg "$bin/pg_ctl" -D "$tmp/data" -l "$tmp/postgres.log" -w -o "-k $tmp -c listen_addresses= -c fsync=off" start > /dev/null ||
   { cat "$tmp/postgres.log"; stop "Postgres did not start"; }
 
-export PGHOST=$tmp PGPORT=5432 RD_TEST_PG_BIN=$bin RD_TEST_MEMOS=$memos
+export PGHOST=$tmp PGPORT=5432 RD_TEST_PG_BIN=$bin RD_TEST_MEMOS=$memos RD_TEST_CHROME=$chrome
 "$bin/psql" -X -q -U postgres -d postgres -c 'CREATE ROLE memos LOGIN'
 "$py" -m unittest "$@"                  # tests/run.sh tests.test_box

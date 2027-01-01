@@ -295,9 +295,9 @@ class Words(unittest.TestCase):
         found = {"result": "found", "backup_id": "2027-01-01T020003Z", "taken_at": "2027-01-01T02:00:03Z", "tried": 1}
         says = lambda verdict_, reason, walk: verdict.headline({**self.run_record(verdict_, reason), "walk_back": walk})
         self.assertEqual(says("broken", "restore_failed", found), "Broken. The newest backup does not restore. "
-                         "The newest one that works is from 1 Jan 02:00.")
+                         "The newest one that works is from 1 Jan, 02:00 UTC.")
         self.assertEqual(says("no_backup", "none_arrived", {**found, "taken_at": "2026-12-31T14:05:59Z"}),
-                         "No backup arrived. The newest one that works is from 31 Dec 14:05.")
+                         "No backup arrived. The newest one that works is from 31 Dec, 14:05 UTC.")
         none = {"result": "none", "backup_id": None, "taken_at": None, "tried": 2}
         self.assertEqual(says("broken", "counts_differ", none),
                          "Broken. Rows are missing after the restore. No older backup we tried works.")
@@ -306,7 +306,7 @@ class Words(unittest.TestCase):
         self.assertEqual(says("broken", "restore_failed", {**none, "result": "cut_short"}),
                          "Broken. The newest backup does not restore. We couldn't check older backups tonight.")
         self.assertEqual(says("looks_wrong", "looks_wrong", found), "Restores, but looks wrong. It does not look like the "
-                         "last good backup. The newest one that works is from 1 Jan 02:00.")
+                         "last good backup. The newest one that works is from 1 Jan, 02:00 UTC.")
         for verdict_, reason in (("recoverable", "ok"), ("not_tested", "bench_suspect")):
             self.assertEqual(says(verdict_, reason, found), says(verdict_, reason, None))      # nothing to add there
 

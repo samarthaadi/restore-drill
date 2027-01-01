@@ -919,6 +919,33 @@ class Destroy(Live):
                 self.assertIn("nothing was destroyed", self.said)
         self.assert_nothing_destroyed()
 
+    def test_the_newest_record_is_the_one_restore_uses(self):
+        from agent import ledger
+        bad = {"dump_sha256": "0" * 64}
+        self.prove(name="2027-01-01T050002Z.json", **bad)                # as text, these three sort after -10
+        self.prove(name="2027-01-01T050002Z-2.json", **bad)
+        self.prove(name="notes.json", **bad)                             # a stray file isn't a record
+        self.prove(name="2027-01-01T050002Z-10.json")
+        self.assertEqual(ledger.last_good()["dump_sha256"], self.manifest["dump"]["sha256"])
+        self.assertEqual(self.destroy("notes", "--yes-really"), 0, self.said)
+
+    def test_the_newest_record_refused_is_the_one_restore_uses(self):
+        from agent import ledger
+        self.prove(name="2027-01-01T050002Z-10.json", dump_sha256="0" * 64)
+        self.prove(name="2027-01-01T050002Z-2.json")
+        self.prove(name="2027-01-01T050002Z.json")
+        self.assertEqual(ledger.last_good()["dump_sha256"], "0" * 64)
+        self.assertNotEqual(self.destroy("notes", "--yes-really"), 0)
+        self.assert_nothing_destroyed()
+
+    def test_not_with_only_a_stray_name(self):
+        from agent import ledger
+        self.prove(name="notes.json")
+        self.assertIsNone(ledger.last_good())
+        self.assertNotEqual(self.destroy("notes", "--yes-really"), 0)
+        self.assertIn("nothing was destroyed", self.said)
+        self.assert_nothing_destroyed()
+
     def test_not_while_a_backup_or_a_restore_runs(self):
         self.prove()
         self.lock()

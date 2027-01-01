@@ -522,6 +522,23 @@ class NoteText(Compare):
         self.assertEqual(self.compared(old, app(empty_notes=23)), ["Note text: 4% blank before, 10% now."])
         self.assertEqual(self.compared(old, app(empty_notes=40)), ["Note text: 4% blank before, 17% now."])
 
+    def test_a_steady_share_in_a_growing_app(self):
+        self.assertEqual(self.compared(app(notes=100, empty_notes=10), app(notes=200, empty_notes=21)), [])
+
+    def test_the_count_limit_from_both_sides(self):
+        old = app(notes=100, empty_notes=10)
+        self.assertEqual(self.compared(old, app(notes=50, empty_notes=15)), [])           # 5 more, 20 points
+        self.assertEqual(self.compared(old, app(notes=50, empty_notes=16)), ["Note text: 10% blank before, 32% now."])
+
+    def test_the_share_limit_from_both_sides(self):
+        old = app(notes=100, empty_notes=10)
+        self.assertEqual(self.compared(old, app(notes=200, empty_notes=30)), [])           # 20 more, exactly 5 points
+        self.assertEqual(self.compared(old, app(notes=200, empty_notes=31)), ["Note text: 10% blank before, 16% now."])
+
+    def test_a_real_rise_on_top_of_a_baseline(self):
+        self.assertEqual(self.compared(app(notes=100, empty_notes=10), app(notes=200, empty_notes=40)),
+                         ["Note text: 10% blank before, 20% now."])
+
 
 class Structure(Compare):
     def without(self, side, table, column=None):

@@ -136,6 +136,30 @@ class Start(unittest.TestCase):
         self.wait("a1")
         self.assertEqual(self.start()[0], 202)
 
+    def test_an_attempt_that_starts_while_a_file_arrives(self):
+        self.send_all()
+        with open(self.slow, "w") as f:
+            f.write("2")
+        port = int(self.bench.url.rsplit(":", 1)[1])
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+            s.sendall(f"PUT /files/memos.dump HTTP/1.1\r\nHost: x\r\nX-Sha256: {sha(b'y' * 100)}\r\n"
+                      "Content-Length: 100\r\n\r\n".encode() + b"y" * 50)
+            time.sleep(0.2)                                          # the bench is reading the body
+            self.assertEqual(self.start()[0], 202)
+            s.sendall(b"y" * 50)
+            answer = b""
+            while chunk := s.recv(1000):
+                answer += chunk
+        head, _, body = answer.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.0 409 ") or head.startswith(b"HTTP/1.1 409 "), answer)
+        self.assertIn(f"Content-Length: {len(body)}".encode(), head)            # a whole answer, then a clean close
+        files = self.env["RD_BENCH_FILES"]
+        with open(os.path.join(files, "memos.dump"), "rb") as f:
+            self.assertEqual(f.read(), b"x")                         # the attempt's file is still there
+        self.assertEqual([n for n in os.listdir(files) if n.startswith(".part-")], [])
+        self.assertEqual(helpers.get(self.bench.url + "/health")[0], 200)
+        self.assertEqual(helpers.get(self.bench.url + "/attempts/a1")[0], 200)
+
     def test_at_the_same_moment(self):
         self.send_all()
         with open(self.slow, "w") as f:

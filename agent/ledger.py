@@ -10,7 +10,7 @@ from common import box, recipe, settings
 
 KINDS = ("wipe_check", "nightly", "second_chance", "manual", "rehearsal", "gate")
 SCHEDULED = ("nightly", "second_chance")          # the kinds the clock starts
-RECORD_NAME = re.compile(r"^(\d{4}-\d\d-\d\dT\d{6})Z(?:-(\d+))?\.json$")     # anything else isn't ours
+RECORD_NAME = settings.RECORD_NAME                # shared with ops/demo.py, which has no agent/ on demo-app
 
 
 def _folder():
@@ -101,13 +101,19 @@ def done_tonight(now):
     return latest(SCHEDULED, tonight) is not None
 
 
+ON_TIME_S = 3 * 3600
+
+
 def nights(limit=30):
     """The scheduled nights, newest first: {time, verdict, kind}. A night runs from one 02:00 to the next, and a
-    real verdict in it (the second chance's, say) takes the place of a Not tested."""
+    real verdict in it (the second chance's, say) takes the place of a Not tested. Only runs started within
+    ON_TIME_S of drill_at count: a scheduled kind started by hand at another hour is not a night."""
     found = {}
     for _, run in _records():
         started = _started(run)
         if run.get("kind") not in SCHEDULED or run.get("state") != "done" or started is None:
+            continue
+        if (started - verdict.due(started, "drill_at")).total_seconds() >= ON_TIME_S:
             continue
         said = run.get("verdict") if run.get("verdict") in verdict.FIRST_WORDS else None
         night = verdict.due(started)
@@ -162,10 +168,7 @@ def mark_interrupted():
             print(f"interrupted  run {name[:-5]} was left running; it is Not tested")
 
 
-def _order(name):
-    """2027-01-01T050002Z-10 comes after 2027-01-01T050002Z-2."""
-    stamp, n = RECORD_NAME.match(name).groups()
-    return stamp, int(n or 1)
+_order = settings.record_order
 
 
 def markdown(run):

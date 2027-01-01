@@ -4,59 +4,101 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Restore Drill</title>
+<meta name="description" content="Every night, this restores the newest backup of a notes app on a wiped computer with no internet,
+  and says whether the notes really came back.">
+<meta property="og:title" content="Restore Drill">
+<meta property="og:description" content="Every night, this restores the newest backup of a notes app on a wiped computer with no internet,
+  and says whether the notes really came back.">
 {{owner}}<meta name="token" content="{{token}}">{{/owner}}
 <style>
-  :root { color-scheme: light dark; --ok: #1a7f37; --bad: #c62828; --dim: #6b7280; }
-  body { font: 17px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; }
-  h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 .5rem; }
-  .badge { display: inline-block; background: #fde68a; color: #5c3d00; border-radius: .3rem; padding: .1rem .5rem;
-           font-size: .85rem; margin-bottom: .5rem; }
-  .sub { margin: 0 0 1.5rem; }
-  ul { list-style: none; padding: 0; margin: 0 0 1.5rem; }
-  li { padding: .3rem 0; border-bottom: 1px solid rgba(127, 127, 127, .25); display: flex; justify-content: space-between; }
-  .pass { color: var(--ok); } .fail, .error { color: var(--bad); } .not_checked { color: var(--dim); }
-  .small { color: var(--dim); font-size: .85rem; }
-  .warn { color: var(--bad); font-weight: 600; }
-  h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
-  .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+  /* Each text colour is at least 4.5:1 on its background, light and dark (test_web.Looks checks it). */
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#ffffff, #15171a);
+    --text: light-dark(#1d2025, #e7e9ec);
+    --dim: light-dark(#59616d, #a3abb7);
+    --ok: light-dark(#1a7f37, #5bd17e);
+    --bad: light-dark(#c0262d, #ff8a80);
+    --err: light-dark(#8a4d00, #f0b552);
+    --link: light-dark(#0a58ca, #8ab4ff);
+    --line: light-dark(#dde1e6, #32373e);
+    --badge-bg: light-dark(#fdeba3, #3d3000);
+    --badge-text: light-dark(#5c3d00, #ffe08a);
+  }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 17px/1.55 system-ui, -apple-system, sans-serif;
+         overflow-wrap: anywhere; }
+  main { max-width: 42rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  .brand { font-weight: 700; margin: 0 0 .25rem; }
+  #intro { margin: 0 0 2rem; }
+  .small { color: var(--dim); font-size: .875rem; }
+  #when { margin: 0 0 .35rem; }
+  h1 { font-size: clamp(1.75rem, 1rem + 3.5vw, 2.25rem); line-height: 1.15; margin: 0 0 1rem; }
+  #loss { font-size: 1.3rem; line-height: 1.35; font-weight: 600; margin: 0 0 .25rem; }
+  #newest { margin: 0 0 2rem; }
+  h2 { font-size: 1.05rem; margin: 2.25rem 0 .5rem; }
+  .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; margin: 0 0 1rem; }
   .compare h2 { margin-top: 0; }
-  @media (max-width: 32rem) { .compare { grid-template-columns: 1fr; gap: 0; } }
+  @media (max-width: 36rem) { .compare { grid-template-columns: 1fr; gap: .25rem; } }
+  ul { list-style: none; padding: 0; margin: 0 0 1rem; }
+  li { display: flex; flex-wrap: wrap; column-gap: 1rem; padding: .4rem 0; border-bottom: 1px solid var(--line); }
+  li > span:last-child { margin-left: auto; text-align: right; }        /* too narrow: on its own line, not split */
   ul.findings { list-style: disc; padding-left: 1.2rem; }
-  ul.findings li { display: list-item; border: 0; padding: .1rem 0; }
-  [hidden] { display: none; }
-  .act { border: 1px solid rgba(127, 127, 127, .4); border-radius: .4rem; padding: .5rem 1rem 1rem; margin: 1.5rem 0; }
-  .act input { font: inherit; width: 8rem; }
+  ul.findings li, ol li { display: list-item; border: 0; padding: .15rem 0; }
+  ol { padding-left: 1.3rem; margin: 0 0 1rem; }
+  .pass { color: var(--ok); }
+  .fail, .warn { color: var(--bad); }
+  .error { color: var(--err); }
+  .not_checked { color: var(--dim); }
+  .warn { font-weight: 600; }
+  .badge { display: inline-block; background: var(--badge-bg); color: var(--badge-text); border-radius: .3rem;
+           padding: .1rem .55rem; font-size: .875rem; font-weight: 600; margin: 0 0 .75rem; }
+  a { color: var(--link); }
+  a:focus-visible, button:focus-visible, input:focus-visible { outline: 3px solid var(--link); outline-offset: 2px; }
+  p:empty, ul:empty { display: none; }
+  [hidden] { display: none !important; }
+  .act { border: 1px solid var(--line); border-radius: .5rem; padding: .25rem 1rem 1rem; margin: 2.25rem 0 0; }
+  .act h2 { margin-top: 1.25rem; }
+  .act input, button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--dim);
+                       border-radius: .3rem; padding: .25rem .75rem; }
+  .act input { width: 8rem; }
 </style>
 </head>
 <body>
-<div class="badge" id="planted"{{planted_hidden}}>Planted by us for the demo</div>
+<main>
+<p class="brand" id="brand">Restore Drill</p>
+<p id="intro">Every night, this takes the newest backup of a notes app, restores it on a wiped computer with no
+  internet, and checks that the notes are really there. If that backup is bad, it finds the newest one that works,
+  and the owner can put the app back from it.</p>
 <p class="warn" id="overdue"{{overdue_hidden}}>The drill is overdue: no scheduled drill has run for more than a day.</p>
+<div class="badge" id="planted"{{planted_hidden}}>Planted by us for the demo</div>
+<p class="small" id="when"></p>
 <h1 id="headline">{{headline}}</h1>
-<p class="sub" id="sub"></p>
+<p id="loss"></p>
+<p id="newest"></p>
+<div class="compare" id="compare" hidden>
+  <section>
+    <h2>What the usual checks said</h2>
+    <ul id="usual"></ul>
+  </section>
+  <section>
+    <h2>What we found when we restored it</h2>
+    <p><strong id="restore-verdict"></strong> <span id="restore-notes"></span></p>
+  </section>
+</div>
+<p id="sub"></p>
 <div id="explanation"{{explanation_hidden}}>
   <p id="explanation-text">{{explanation}}</p>
   <p class="small" id="explanation-note"{{explanation_note_hidden}}>Written by an AI model. Code decided the verdict.</p>
 </div>
-<div class="compare" id="compare" hidden>
-  <section>
-    <h2>What the usual checks say</h2>
-    <ul id="usual"></ul>
-  </section>
-  <section>
-    <h2>What the restore says</h2>
-    <p><strong id="restore-verdict"></strong> <span id="restore-notes"></span></p>
-  </section>
-</div>
-<p class="sub" id="newest" hidden></p>
+<h2 id="checks-title" hidden>What we checked</h2>
 <ul class="findings" id="findings"></ul>
 <ul id="checks"></ul>
 <p id="photos" hidden></p>
 <p class="small" id="stages"></p>
-<p class="small" id="when"></p>
 <p class="small" id="report"{{report_hidden}}>Report not saved yet.</p>
-<p class="small" id="next"></p>
-<h2 id="nights-title" hidden>Nights</h2>
+<h2 id="nights-title" hidden>Nights it ran by itself</h2>
 <ul id="nights"></ul>
+<p class="small" id="next"></p>
 {{owner}}<section class="act">
   <h2>Restore the notes app</h2>
   <p class="small">This replaces the live notes app with the last good backup. Notes written since then are lost.
@@ -69,8 +111,22 @@
   <button id="drill-button" type="button">Run a drill</button>
   <p id="drill-said"></p>
 </section>{{/owner}}
-<p class="small">Every night this restores the newest backup of a notes app on a wiped computer with no internet,
-  checks it, and says whether the data could be recovered.</p>
+<section id="how">
+  <h2>How it works</h2>
+  <ol>
+    <li>At 02:00 UTC the app's own backup job sends the notes and photos to Box.</li>
+    <li>At 05:00 UTC a second computer wipes a third one, proves that the wipe worked and that it has no internet, and
+      restores the backup there.</li>
+    <li>Code checks that every table has as many rows as when the backup was made and that every photo file is
+      unchanged, and decides the verdict. An AI model only explains a bad night in plain words.</li>
+    <li>If the backup is bad, older ones are tried until one works. The owner can press Restore to put that one back
+      into the live app.</li>
+  </ol>
+  <p class="small">When we damage a backup on purpose, this page says “Planted by us”.</p>
+  <p class="small">The notes are sample notes, made for this demo.</p>
+</section>
+<p><a id="code" href="https://github.com/samarthaadi/restore-drill">See the code on GitHub</a></p>
+</main>
 <script>
   const WORDS = {pass: "yes", fail: "no", not_checked: "not checked", error: "no result"};
   const VERDICTS = {recoverable: "Recoverable. Photos not opened.", looks_wrong: "Restores, but looks wrong.",
@@ -78,85 +134,83 @@
   const FIRST = {recoverable: "Recoverable.", looks_wrong: "Restores, but looks wrong.", broken: "Broken.",
                  no_backup: "No backup arrived.", not_tested: "Not tested."};
   const CLASSES = {recoverable: "pass", looks_wrong: "fail", broken: "fail", no_backup: "fail", not_tested: "error"};
-  const when = (t) => t.replace("T", " ").replace(/:\d\dZ$/, " UTC");
+  const STARTED = {manual: "started by hand", nightly: "ran by itself",
+                   second_chance: "ran by itself, second try of the night"};
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const $ = (id) => document.getElementById(id);
+  const number = (n) => typeof n === "number" && isFinite(n);
+
+  // "1 Jan 2027, 05:00 UTC" from the text itself, so it is the same in every zone and language; "" if not a time
+  function when(t) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)/.exec(typeof t === "string" ? t : "");
+    return m ? `${Number(m[3])} ${MONTHS[m[2] - 1]} ${m[1]}, ${m[4]}:${m[5]} UTC` : "";
+  }
+
+  function restored(s) {                 // never rounded down to 0 seconds
+    if (s.verdict !== "recoverable" || !number(s.recover_seconds)) return "";
+    return s.recover_seconds < 0.1 ? "Restored in under 0.1 seconds." :
+      `Restored in ${s.recover_seconds.toFixed(1)} seconds.`;
+  }
+
+  function list(id, items, make) {       // every value from the state goes in as text
+    const ul = $(id);
+    ul.replaceChildren();
+    for (const item of items || []) {
+      const li = document.createElement("li");
+      for (const [text, kind] of make(item)) {
+        const span = document.createElement("span");
+        span.textContent = text;
+        if (kind) span.className = kind;
+        li.append(span);
+      }
+      ul.append(li);
+    }
+  }
 
   function show(s) {
-    $("headline").textContent = s.headline || "";
+    $("overdue").hidden = !s.overdue;
     $("planted").hidden = !s.planted;
-    const sub = [];
-    if (s.verdict === "recoverable" && typeof s.recover_seconds === "number") {
-      sub.push(`Restored in ${Math.round(s.recover_seconds)} seconds.`);
-    }
-    const notes = typeof s.notes_expected === "number" && typeof s.notes_restored === "number";
-    const compare = (s.usual_checks || []).length > 0;       // the columns say the loss and the notes instead
-    if (!compare && s.loss_text && s.verdict) sub.push(s.loss_text);
-    if (!compare && notes) sub.push(`${s.notes_restored} of ${s.notes_expected} notes came back.`);
-    $("sub").textContent = sub.join(" ");
+    const at = when(s.finished_at);
+    // a scheduled kind ran by itself only if it is one of the nights; started by hand, it gets no ending
+    const night = (s.nights || []).some((n) => s.started_at && n.time === s.started_at);
+    const started = s.kind === "manual" || night ? STARTED[s.kind] : "";
+    $("when").textContent = at ? `Latest drill: ${at}${started ? ", " + started : ""}.` : "";
+    $("headline").textContent = s.headline || "";
+    $("headline").className = CLASSES[s.verdict] || "";
+    $("loss").textContent = s.verdict ? s.loss_text || "" : "";
+    const newest = s.verdict === "looks_wrong" ? "Restore uses the backup from" : "The last good backup is from";
+    const proven = when(s.last_proven_at);
+    $("newest").textContent = proven ? `${newest} ${proven}.` : "";
+    const notes = number(s.notes_expected) && number(s.notes_restored);
+    const compare = (s.usual_checks || []).length > 0;       // the columns say the notes and the seconds instead
+    $("compare").hidden = !compare;
+    list("usual", s.usual_checks, (c) => [[c.label], [c.says]]);
+    $("restore-verdict").textContent = FIRST[s.verdict] || "";
+    $("restore-verdict").className = CLASSES[s.verdict] || "";
+    $("restore-notes").textContent = [notes ? `${s.notes_expected} notes expected, ${s.notes_restored} came back.` : "",
+                                      restored(s)].filter(Boolean).join(" ");
+    const back = notes ? `${s.notes_restored} of ${s.notes_expected} notes came back.` : "";
+    $("sub").textContent = compare ? "" : [restored(s), back].filter(Boolean).join(" ");
     const explained = s.explanation;                          // the model's words: only ever as text
     $("explanation").hidden = !explained;
     $("explanation-text").textContent = explained ? explained.text || "Explanation unavailable." : "";
     $("explanation-note").hidden = !(explained && explained.text);
-    $("compare").hidden = !compare;
-    $("newest").hidden = !compare;
-    const usual = $("usual");
-    usual.replaceChildren();
-    for (const c of s.usual_checks || []) {
-      const li = document.createElement("li");
-      const label = document.createElement("span");
-      const says = document.createElement("span");
-      label.textContent = c.label;
-      says.textContent = c.says;
-      li.append(label, says);
-      usual.append(li);
-    }
-    $("restore-verdict").textContent = FIRST[s.verdict] || "";
-    $("restore-verdict").className = CLASSES[s.verdict] || "";
-    $("restore-notes").textContent = notes ? `${s.notes_expected} notes expected, ${s.notes_restored} came back.` : "";
-    const newest = s.verdict === "looks_wrong" ? "Restore uses the backup from" : "The last good backup is from";
-    $("newest").textContent = [s.last_proven_at ? `${newest} ${when(s.last_proven_at)}.` : "",
-                               s.loss_text || ""].filter(Boolean).join(" ");
-    const findings = $("findings");
-    findings.replaceChildren();
-    for (const f of s.findings || []) {
-      const li = document.createElement("li");
-      li.textContent = f;
-      findings.append(li);
-    }
-    const list = $("checks");
-    list.replaceChildren();
-    for (const c of s.checks || []) {
-      const li = document.createElement("li");
-      const label = document.createElement("span");
-      const status = document.createElement("span");
-      label.textContent = c.label;
-      status.textContent = WORDS[c.status] || "no result";
-      status.className = WORDS[c.status] ? c.status : "error";
-      li.append(label, status);
-      list.append(li);
-    }
-    const photos = typeof s.photos_found === "number" && typeof s.photos_expected === "number";
+    $("checks-title").hidden = !(s.checks || []).length;
+    list("findings", s.findings, (f) => [[f]]);
+    list("checks", s.checks, (c) => [[c.label], [WORDS[c.status] || "no result", WORDS[c.status] ? c.status : "error"]]);
+    const photos = number(s.photos_found) && number(s.photos_expected);
     $("photos").hidden = !photos;
     $("photos").textContent = photos ?
       `${s.photos_found} of ${s.photos_expected} photo files are in the backup and undamaged. Not opened in the app.` : "";
-    $("stages").textContent = (s.stages || []).map((t) => `${t.name} ${t.seconds.toFixed(1)} s`).join(" · ");
-    $("when").textContent = s.finished_at ? `Checked ${s.finished_at.replace("T", " ").replace("Z", " UTC")}.` : "";
-    $("overdue").hidden = !s.overdue;
+    const stages = (s.stages || []).filter((t) => number(t.seconds));
+    $("stages").textContent = stages.length ?
+      "How long each step took: " + stages.map((t) => `${t.name} ${t.seconds.toFixed(1)} s`).join(" · ") : "";
     $("report").hidden = s.report_saved !== false;
-    $("next").textContent = s.next_run_at ? `Next drill: ${when(s.next_run_at)}.` : "";
-    const nights = $("nights");
-    nights.replaceChildren();
-    for (const n of s.nights || []) {
-      const li = document.createElement("li");
-      const day = document.createElement("span");
-      const said = document.createElement("span");
-      day.textContent = when(n.time) + (n.kind === "second_chance" ? " (second chance)" : "");
-      said.textContent = VERDICTS[n.verdict] || "Could not be read.";
-      said.className = CLASSES[n.verdict] || "error";
-      li.append(day, said);
-      nights.append(li);
-    }
+    list("nights", s.nights, (n) => [[when(n.time) + (n.kind === "second_chance" ? " (second try)" : "")],
+                                     [VERDICTS[n.verdict] || "Could not be read.", CLASSES[n.verdict] || "error"]]);
     $("nights-title").hidden = !(s.nights || []).length;
+    const next = when(s.next_run_at);
+    $("next").textContent = next ? `Next drill: ${next}.` : "";
   }
 
   async function refresh() {

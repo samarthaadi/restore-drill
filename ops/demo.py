@@ -151,10 +151,11 @@ def _last_good():
     the backup's folder holds the files with its proven hashes."""
     try:
         folder = box.find_folder(settings.BOX_ROOT, "last-good")
-        names = [e for e in box.items(folder) if e["type"] == "file" and e["name"].endswith(".json")] if folder else []
+        names = [e for e in box.items(folder) if e["type"] == "file"
+                 and settings.RECORD_NAME.match(e["name"])] if folder else []
         if not names:
             return False
-        newest = max(names, key=lambda e: e["name"])
+        newest = max(names, key=lambda e: settings.record_order(e["name"]))    # as ledger.last_good()
         record = json.loads(box.download(newest["id"], newest["size"], newest["sha1"]))
         request = {"backup_id": record["backup_id"], "dump_sha256": record["dump_sha256"],   # as the agent asks
                    "files_sha256": record["files_sha256"], "recipe": record.get("recipe", recipe.DEFAULT),

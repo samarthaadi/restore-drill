@@ -127,11 +127,12 @@ def health():
 
 
 FILES = ("memos.dump", "files.tar.gz", "manifest.json")
+BUSY = "busy"                  # receive()'s answer when an attempt started while the file arrived
 
 
 def receive(name, stream, length, sha256):
-    """Keeps NAME only if all LENGTH bytes arrived and their SHA-256 is SHA256: {"bytes", "sha256"}, else None.
-    A file that fails leaves nothing behind, and an earlier good copy stays."""
+    """Keeps NAME only if all LENGTH bytes arrived and their SHA-256 is SHA256: {"bytes", "sha256"}, else None, or
+    BUSY if an attempt is running. A file that fails leaves nothing behind, and an earlier good copy stays."""
     os.makedirs(settings.BENCH_FILES, exist_ok=True)
     fd, part = tempfile.mkstemp(dir=settings.BENCH_FILES, prefix=".part-")
     h, left = hashlib.sha256(), length
@@ -146,7 +147,10 @@ def receive(name, stream, length, sha256):
                 left -= len(block)
         if left or h.hexdigest() != sha256.lower():
             return None
-        os.replace(part, os.path.join(settings.BENCH_FILES, name))
+        with _attempts:                           # an attempt may have started while the file arrived
+            if _running():
+                return BUSY
+            os.replace(part, os.path.join(settings.BENCH_FILES, name))
         return {"bytes": length, "sha256": h.hexdigest()}
     finally:
         if os.path.exists(part):
@@ -241,6 +245,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
             return
+        if kept is BUSY:
+            return self._send(409)                # the body was all read, so the connection is in order
         if kept is None:
             self.close_connection = True          # the body may not all have been read
             return self._send(422)
