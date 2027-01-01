@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/run.sh [test names]: every test (or the ones named), against a throwaway Postgres 17 that is removed afterwards.
-# Without names, every module runs on its own, six at a time, each with its own Postgres.
+# Without names, ruff first looks for plain mistakes (its first run downloads it), then every module runs on its own, six at a time, each with its own Postgres.
 # Uses the Memos in .tools/ and Chrome (RD_TEST_CHROME, else the usual places). As root, Postgres runs as the user
 # postgres, because initdb refuses root.
 set -euo pipefail
@@ -9,6 +9,10 @@ cd "$(dirname "$0")/.."
 stop() { echo "STOP: $*" >&2; exit 1; }
 
 if [ $# = 0 ]; then
+  command -v uvx > /dev/null || stop "uvx was not found: install uv"
+  # undefined names, unused imports, broken syntax and the like; no style rules
+  uvx ruff@0.17.8 check --quiet --no-cache --isolated --target-version py311 --select F,E9,PLE,B006,B008 . ||
+    stop "ruff found a mistake, or could not run"
   out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
   modules=$(ls -S tests/test_*.py | xargs -n 1 basename -s .py)          # the longest first: they take the most time
   # .ok is made only after a pass, so a module that was killed or never ran counts as failed
