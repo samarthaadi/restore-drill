@@ -1,5 +1,6 @@
 """Starts Memos and talks to it, for the live app and for a restored copy: python3 -m common.memos serve."""
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import sys
 import time
 import typing
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from common import pg, settings
@@ -28,6 +30,10 @@ def _env(db, data_dir, addr, port):
             "MEMOS_ADDR": addr, "MEMOS_PORT": str(port)}
 
 
+class Ended(RuntimeError):
+    """Memos ended by itself before it answered (start() raises a plain RuntimeError if it was only too slow)."""
+
+
 def start(db, data_dir, port):
     """A Memos on DB and DATA_DIR at 127.0.0.1:PORT, once it answers. It never applies a configuration."""
     os.makedirs(data_dir, exist_ok=True)
@@ -41,8 +47,10 @@ def start(db, data_dir, port):
             with urllib.request.urlopen(copy.url + "/healthz", timeout=1) as r:
                 if r.status == 200:
                     return copy
-        except OSError:
+        except (OSError, http.client.HTTPException):         # an answer that can't be read: not up yet
             time.sleep(0.05)
+    if proc.poll() is not None:
+        raise Ended("Memos ended by itself at the start")
     stop(copy)
     raise RuntimeError(f"Memos did not start within {settings.MEMOS_START_S:g} s")
 
@@ -135,6 +143,52 @@ def drop_token(db):
                FROM jsonb_array_elements(value::jsonb -> 'tokens') t WHERE t ->> 'tokenId' <> :'id'))::text
          WHERE key = 'PERSONAL_ACCESS_TOKENS'
            AND value::jsonb -> 'tokens' @> jsonb_build_array(jsonb_build_object('tokenId', :'id'));""", id=TOKEN_ID)
+
+
+# The notes GET /api/memos lists for FIRST_ADMIN, measured on 26.11.3: comments too, in a space or not, dated in the
+# future or not; only not archived, only with a creator that exists; the admin's own in any visibility, anyone
+# else's only if public or protected.
+LISTED_SQL = f"""SELECT count(*) FROM memo m WHERE m.row_status = 'NORMAL'
+  AND EXISTS (SELECT 1 FROM "user" u WHERE u.id = m.creator_id)
+  AND (m.creator_id = {FIRST_ADMIN} OR m.visibility IN ('PUBLIC', 'PROTECTED'));"""
+PAGE_SIZE = 1000            # the most Memos gives in one page (measured); the rest come with nextPageToken
+NO_ADMIN = "the notes were not listed, because there is no active admin"
+
+
+def _object(answer):
+    if not isinstance(answer, dict):
+        raise ValueError("the answer is not a JSON object")
+    return answer
+
+
+def check_app(copy, facts, token, expected):
+    """What the restored COPY shows, for the app_opens check: {"status": pass or fail, "detail", "expected",
+    "actual"}. FACTS are the copy's (None if they couldn't be read); TOKEN is ours for FIRST_ADMIN and EXPECTED the
+    count of LISTED_SQL, each None if there is no one to list the notes as or it couldn't be made. With 0 active
+    admins only /healthz is asked. Only counts are kept from Memos's answers. Raises what urllib and call() raise
+    when Memos doesn't answer as it should, http.client.HTTPException or ValueError for an answer that can't be
+    read, and LookupError if the app is set up but there is no TOKEN."""
+    with urllib.request.urlopen(copy.url + "/healthz", timeout=settings.HTTP_TIMEOUT_S) as r:
+        r.read()
+    if facts is not None and facts["active_admins"] == 0:
+        return {"status": "pass", "detail": NO_ADMIN, "expected": None, "actual": None}
+    if _object(call(copy.url, "/api/instance/profile")).get("needsSetup") is not False:
+        return {"status": "fail", "detail": "the app asks to be set up", "expected": None, "actual": None}
+    if token is None:
+        raise LookupError("there is no token to list the notes with")
+    shown, page = 0, ""
+    while True:
+        query = urllib.parse.urlencode({"pageSize": PAGE_SIZE} | ({"pageToken": page} if page else {}))
+        answer = _object(call(copy.url, "/api/memos?" + query, token=token))
+        listed = answer.get("memos", [])
+        if not isinstance(listed, list):
+            raise ValueError("memos is not a list")
+        shown += len(listed)
+        page = answer.get("nextPageToken")
+        if not page:
+            break
+    return {"status": "pass" if shown == expected else "fail", "detail": f"{shown} of {expected} notes and comments",
+            "expected": expected, "actual": shown}
 
 
 if __name__ == "__main__" and sys.argv[1:] == ["serve"]:

@@ -93,6 +93,7 @@
 <h2 id="checks-title" hidden>What we checked</h2>
 <ul class="findings" id="findings"></ul>
 <ul id="checks"></ul>
+<p id="app"></p>
 <p id="photos"></p>
 <p class="small" id="stages"></p>
 <p class="small" id="report"{{report_hidden}}>Report not saved yet.</p>
@@ -117,8 +118,9 @@
     <li>At 02:00 UTC the app's own backup job sends the notes and photos to Box.</li>
     <li>At 05:00 UTC a second computer wipes a third one, proves that the wipe worked and that it has no internet, and
       restores the backup there.</li>
-    <li>Code checks that every table has as many rows as when the backup was made and that every photo file is
-      unchanged, and decides the verdict. An AI model only explains a bad night in plain words.</li>
+    <li>Code checks that every table has as many rows as when the backup was made, that every photo file is
+      unchanged, and that the app opens on the restored copy and lists its notes. Then it decides the verdict. An AI
+      model only explains a bad night in plain words.</li>
     <li>If the backup is bad, older ones are tried until one works. The owner can press Restore to put that one back
       into the live app.</li>
   </ol>
@@ -198,6 +200,10 @@
     $("checks-title").hidden = !(s.checks || []).length;
     list("findings", s.findings, (f) => [[f]]);
     list("checks", s.checks, (c) => [[c.label], [WORDS[c.status] || "no result", WORDS[c.status] ? c.status : "error"]]);
+    const app = number(s.app_notes_expected) && number(s.app_notes_shown);
+    $("app").textContent = !app ? "" : s.app_notes_shown === s.app_notes_expected ?
+      `The app opens and shows ${s.app_notes_shown} of ${s.app_notes_expected} notes and comments.` :
+      `The app shows ${s.app_notes_shown} of ${s.app_notes_expected} notes and comments.`;
     $("photos").textContent = number(s.photos_found) && number(s.photos_expected) ?
       `${s.photos_found} of ${s.photos_expected} photo files are in the backup and undamaged. Not opened in the app.` : "";
     const stages = (s.stages || []).filter((t) => number(t.seconds));

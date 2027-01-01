@@ -606,7 +606,8 @@ class LocalBench:
         self.env = clean_bench(test)
         home = self.env["RD_BENCH_HOME"]
         self.env |= {"RD_PG_BIN": os.environ["RD_TEST_PG_BIN"], "RD_BENCH_FILES": os.path.join(home, "rd-incoming"),
-                     "RD_SPRITE_ENV": "true"}
+                     "RD_SPRITE_ENV": "true", "RD_MEMOS": os.environ["RD_TEST_MEMOS"],      # the app opens (slice 8)
+                     "RD_BENCH_MEMOS_PORT": str(free_port())}
         self.service = Service(test, self.env)
         self.url, self.restores = self.service.url, 0
         bench = self

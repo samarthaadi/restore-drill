@@ -197,7 +197,7 @@ class EmptiedNight(LooksWrong):
     def test_facts_that_are_missing_are_no_pass(self):
         manifest = self.add(0)
         checks = [{"id": i, "label": i, "status": s, "detail": "", "expected": None, "actual": None} for i, s in
-                  (("restores", "pass"), ("counts", "pass"), ("app_opens", "not_checked"), ("photo_files", "not_checked"),
+                  (("restores", "pass"), ("counts", "pass"), ("app_opens", "pass"), ("photo_files", "not_checked"),
                    ("photos_open", "not_checked"))]
         for facts in (None, {}, {"notes": 12}, {"active_admins": 1}, {"notes": None, "active_admins": 1},
                       {"notes": "12", "active_admins": True}):
@@ -684,9 +684,11 @@ class LooksWrongNight(LooksWrong):
     def test_a_stray_table_and_a_dropped_column_then_an_ordinary_night(self):
         known = self.add(1)
         self.prove(known)
-        self.emptied("CREATE TABLE heliotrope_ledger (x int); ALTER TABLE memo DROP COLUMN pinned", user="memos")
+        # slice 8: not memo.pinned, without which Memos can't list the notes; it doesn't need memo_share.expires_ts
+        self.emptied("CREATE TABLE heliotrope_ledger (x int); ALTER TABLE memo_share DROP COLUMN expires_ts",
+                     user="memos")
         run = self.drilled()
-        self.assert_looks_wrong(run, ["New tables: 1.", "Column memo.pinned is missing."])
+        self.assert_looks_wrong(run, ["New tables: 1.", "Column memo_share.expires_ts is missing."])
         self.assertEqual(self.proven(run), known["backup_id"])
         ordinary = self.add(-1 / 24)
         run = self.drilled()
@@ -705,7 +707,7 @@ class LooksWrongNight(LooksWrong):
         self.assertEqual(run["findings"], [self.NOTE_TEXT])
 
     CHECKS = [{"id": i, "label": i, "status": s, "detail": "", "expected": None, "actual": None} for i, s in
-              (("restores", "pass"), ("counts", "pass"), ("app_opens", "not_checked"), ("photo_files", "not_checked"),
+              (("restores", "pass"), ("counts", "pass"), ("app_opens", "pass"), ("photo_files", "not_checked"),
                ("photos_open", "not_checked"))]
 
     def odd(self, side, change):

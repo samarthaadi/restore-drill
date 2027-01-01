@@ -88,6 +88,7 @@ def _view(run, now):
                                                  {"label": "Quick look (pg_restore --list)",
                                                   "says": "fine" if looked == 0 else "failed"}]
     findings = run.get("findings") if isinstance(run.get("findings"), list) else []
+    app_expected, app_shown = _app_notes(checks)
     return {"headline": verdict.headline(run),
             "verdict": run.get("verdict") if run.get("verdict") in verdict.FIRST_WORDS else None,
             "reason": run.get("reason") if run.get("reason") in verdict.WORDS else None,
@@ -106,6 +107,7 @@ def _view(run, now):
             "notes_expected": _count(expected.get("notes")), "notes_restored": _count(restored.get("notes")),
             "photos_expected": _photo_count(checks, "expected", _count(expected.get("photos"))), "photos_opened": None,
             "photos_found": _photo_count(checks, "actual", None),
+            "app_notes_expected": app_expected, "app_notes_shown": app_shown,
             "explanation": _explanation(run),
             "report_saved": run.get("report_saved") if isinstance(run.get("report_saved"), bool) else None}
 
@@ -115,6 +117,13 @@ def _photo_count(checks, key, otherwise):
     if it ran. The facts count photos kept in the database too, which have no file to check."""
     found = [_count(c.get(key)) for c in checks if c["id"] == "photo_files" and c.get("status") in ("pass", "fail")]
     return found[0] if found and found[0] is not None else otherwise
+
+
+def _app_notes(checks):
+    """(expected, shown): the app_opens check's own two numbers, only if it passed or failed with both."""
+    found = [(_count(c.get("expected")), _count(c.get("actual"))) for c in checks
+             if c["id"] == "app_opens" and c.get("status") in ("pass", "fail")]
+    return found[0] if found and None not in found[0] else (None, None)
 
 
 def _explanation(run):

@@ -193,7 +193,8 @@ class Backup(unittest.TestCase):
         os.makedirs(self.files)
         os.makedirs(self.home)
         helpers.use(self, {"RD_MEMOS_DATA": self.data, "RD_MEMOS": os.environ["RD_TEST_MEMOS"],
-                           "RD_BENCH_FILES": self.files, "RD_BENCH_HOME": self.home})
+                           "RD_BENCH_FILES": self.files, "RD_BENCH_HOME": self.home,
+                           "RD_BENCH_MEMOS_PORT": str(helpers.free_port())})
         self.manifest = backup.make(self.files, self.db)
         settings.write_json(os.path.join(self.files, "manifest.json"), self.manifest)
 
@@ -212,7 +213,7 @@ class Run(Backup):
         self.assertEqual(answer["state"], "done")
         self.assertEqual([c["id"] for c in answer["checks"]],
                          ["restores", "counts", "app_opens", "photo_files", "photos_open"])
-        self.assertEqual(self.statuses(answer), {"restores": "pass", "counts": "pass", "app_opens": "not_checked",
+        self.assertEqual(self.statuses(answer), {"restores": "pass", "counts": "pass", "app_opens": "pass",   # slice 8
                                                  "photo_files": "pass", "photos_open": "not_checked"})   # slice 4
         for check in answer["checks"]:
             self.assertEqual(set(check), {"id", "label", "status", "detail", "expected", "actual"})
