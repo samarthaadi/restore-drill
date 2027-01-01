@@ -684,9 +684,11 @@ class LooksWrongNight(LooksWrong):
     def test_a_stray_table_and_a_dropped_column_then_an_ordinary_night(self):
         known = self.add(1)
         self.prove(known)
-        self.emptied("CREATE TABLE heliotrope_ledger (x int); ALTER TABLE memo DROP COLUMN pinned", user="memos")
+        # slice 8: not memo.pinned, without which Memos can't list the notes; it doesn't need memo_share.expires_ts
+        self.emptied("CREATE TABLE heliotrope_ledger (x int); ALTER TABLE memo_share DROP COLUMN expires_ts",
+                     user="memos")
         run = self.drilled()
-        self.assert_looks_wrong(run, ["New tables: 1.", "Column memo.pinned is missing."])
+        self.assert_looks_wrong(run, ["New tables: 1.", "Column memo_share.expires_ts is missing."])
         self.assertEqual(self.proven(run), known["backup_id"])
         ordinary = self.add(-1 / 24)
         run = self.drilled()

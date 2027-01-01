@@ -1,5 +1,6 @@
 """Starts Memos and talks to it, for the live app and for a restored copy: python3 -m common.memos serve."""
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -46,7 +47,7 @@ def start(db, data_dir, port):
             with urllib.request.urlopen(copy.url + "/healthz", timeout=1) as r:
                 if r.status == 200:
                     return copy
-        except OSError:
+        except (OSError, http.client.HTTPException):         # an answer that can't be read: not up yet
             time.sleep(0.05)
     if proc.poll() is not None:
         raise Ended("Memos ended by itself at the start")
@@ -154,29 +155,39 @@ PAGE_SIZE = 1000            # the most Memos gives in one page (measured); the r
 NO_ADMIN = "the notes were not listed, because there is no active admin"
 
 
+def _object(answer):
+    if not isinstance(answer, dict):
+        raise ValueError("the answer is not a JSON object")
+    return answer
+
+
 def check_app(copy, facts, token, expected):
     """What the restored COPY shows, for the app_opens check: {"status": pass or fail, "detail", "expected",
     "actual"}. FACTS are the copy's (None if they couldn't be read); TOKEN is ours for FIRST_ADMIN and EXPECTED the
-    count of LISTED_SQL, both None if there is no one to list the notes as. With 0 active admins only /healthz is
-    asked. Only counts are kept from Memos's answers. Raises what urllib and call() raise when Memos doesn't answer
-    as it should, and LookupError if the app is set up but there is no TOKEN."""
+    count of LISTED_SQL, each None if there is no one to list the notes as or it couldn't be made. With 0 active
+    admins only /healthz is asked. Only counts are kept from Memos's answers. Raises what urllib and call() raise
+    when Memos doesn't answer as it should, http.client.HTTPException or ValueError for an answer that can't be
+    read, and LookupError if the app is set up but there is no TOKEN."""
     with urllib.request.urlopen(copy.url + "/healthz", timeout=settings.HTTP_TIMEOUT_S) as r:
         r.read()
     if facts is not None and facts["active_admins"] == 0:
         return {"status": "pass", "detail": NO_ADMIN, "expected": None, "actual": None}
-    if call(copy.url, "/api/instance/profile").get("needsSetup") is not False:
+    if _object(call(copy.url, "/api/instance/profile")).get("needsSetup") is not False:
         return {"status": "fail", "detail": "the app asks to be set up", "expected": None, "actual": None}
     if token is None:
         raise LookupError("there is no token to list the notes with")
     shown, page = 0, ""
     while True:
         query = urllib.parse.urlencode({"pageSize": PAGE_SIZE} | ({"pageToken": page} if page else {}))
-        answer = call(copy.url, "/api/memos?" + query, token=token)
-        shown += len(answer.get("memos") or [])
+        answer = _object(call(copy.url, "/api/memos?" + query, token=token))
+        listed = answer.get("memos", [])
+        if not isinstance(listed, list):
+            raise ValueError("memos is not a list")
+        shown += len(listed)
         page = answer.get("nextPageToken")
         if not page:
             break
-    return {"status": "pass" if shown == expected else "fail", "detail": f"{shown} of {expected} notes",
+    return {"status": "pass" if shown == expected else "fail", "detail": f"{shown} of {expected} notes and comments",
             "expected": expected, "actual": shown}
 
 

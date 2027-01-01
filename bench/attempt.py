@@ -1,4 +1,5 @@
 """One restore on the bench, and its checks. It reports checks and counts, never row values."""
+import http.client
 import os
 import secrets
 import shutil
@@ -82,12 +83,15 @@ def check_app(db, data_dir, facts):
     """The app_opens check: Memos on the restored copy, offline at 127.0.0.1. Everything that counts runs before it
     starts, and it is stopped whatever happens. Only counts and fixed words are kept."""
     token = expected = None
-    if facts and facts["active_admins"]:
+    if facts is None or facts["active_admins"]:
         try:
             expected = int(pg.psql(pg.env(db, "memos"), memos.LISTED_SQL))
             token = memos.add_token(db)
+        except pg.PgTimeout:
+            return _app_problem("error", "the notes could not be counted or the token made in time")
         except (pg.PgError, ValueError, LookupError):
-            return _app_problem("error", "the notes could not be counted or the token made")
+            if facts is not None:        # without facts, Memos's tables may be gone: Memos is asked all the same
+                return _app_problem("error", "the notes could not be counted or the token made")
     if not _port_free(settings.BENCH_MEMOS_PORT):
         return check("app_opens", "error", f"port {settings.BENCH_MEMOS_PORT} is taken")
     try:
@@ -105,13 +109,12 @@ def check_app(db, data_dir, facts):
     except urllib.error.HTTPError as e:      # its body is never read: it may hold note text
         e.close()
         found = {"status": "error" if e.code < 500 else "fail", "detail": f"Memos answered {e.code}"}
-    except LookupError:
-        found = {"status": "error", "detail": "the notes could not be listed without a token"}
-    except ValueError:
-        found = {"status": "fail", "detail": "Memos gave an answer that could not be read"}
-    except OSError:
+    except LookupError:                      # only without facts: a count or token that can't be made is an error
+        found = {"status": "fail", "detail": "the app is set up, but there was nothing to list its notes with"}
+    except (OSError, ValueError, http.client.HTTPException) as e:     # no answer; or cut off, or the wrong shape
         found = {"status": "fail", "detail": "Memos ended by itself during the checks"} if copy.proc.poll() is not None \
-            else {"status": "error", "detail": "Memos did not answer in time"}
+            else {"status": "error", "detail": "Memos did not answer in time"} if isinstance(e, OSError) \
+            else {"status": "fail", "detail": "Memos gave an answer that could not be read"}
     finally:
         memos.stop(copy)
     return _app_problem(**found) if found["status"] != "pass" else check("app_opens", **found)

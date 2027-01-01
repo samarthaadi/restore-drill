@@ -202,8 +202,8 @@
     list("checks", s.checks, (c) => [[c.label], [WORDS[c.status] || "no result", WORDS[c.status] ? c.status : "error"]]);
     const app = number(s.app_notes_expected) && number(s.app_notes_shown);
     $("app").textContent = !app ? "" : s.app_notes_shown === s.app_notes_expected ?
-      `The app opens and shows ${s.app_notes_shown} of ${s.app_notes_expected} notes.` :
-      `The app shows ${s.app_notes_shown} of ${s.app_notes_expected} notes.`;
+      `The app opens and shows ${s.app_notes_shown} of ${s.app_notes_expected} notes and comments.` :
+      `The app shows ${s.app_notes_shown} of ${s.app_notes_expected} notes and comments.`;
     $("photos").textContent = number(s.photos_found) && number(s.photos_expected) ?
       `${s.photos_found} of ${s.photos_expected} photo files are in the backup and undamaged. Not opened in the app.` : "";
     const stages = (s.stages || []).filter((t) => number(t.seconds));

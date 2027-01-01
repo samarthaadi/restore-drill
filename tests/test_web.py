@@ -44,7 +44,8 @@ def record(**change):
                          "isolation": {"internet": "blocked", "connections": 0},
                          "checks": [check("arrived", "pass"), check("same_file", "pass"), check("restores", "pass"),
                                     check("counts", "pass", detail="13 of 13 tables match"),
-                                    check("app_opens", "pass", detail="240 of 240 notes", expected=240, actual=240),
+                                    check("app_opens", "pass", detail="240 of 240 notes and comments",
+                                          expected=240, actual=240),
                                     check("photo_files", "not_checked"),
                                     check("photos_open", "not_checked"), check("looks_like_last_proven", "not_checked")],
                          "timings": {"download_s": 0.5, "restore_db_s": 0.4, "unpack_files_s": 0.1, "checks_s": 0.6},
@@ -197,8 +198,8 @@ class View(unittest.TestCase):
 
 
 class AppLine(unittest.TestCase):
-    """Slice 8: "The app opens and shows 240 of 240 notes." From the app_opens check's own two numbers, and only
-    when it passed or failed."""
+    """Slice 8: "The app opens and shows 240 of 240 notes and comments." From the app_opens check's own two numbers,
+    and only when it passed or failed."""
 
     def view(self, status, actual, expected=240):
         run = record()
@@ -1537,7 +1538,8 @@ class Shown(unittest.TestCase):
         self.assertIn("Row counts match yes", doms["recoverable"].shown("checks"))
         self.assertEqual(doms["recoverable"].shown("photos"),
                          "20 of 20 photo files are in the backup and undamaged. Not opened in the app.")
-        self.assertEqual(doms["recoverable"].shown("app"), "The app opens and shows 240 of 240 notes.")     # slice 8
+        self.assertEqual(doms["recoverable"].shown("app"),
+                         "The app opens and shows 240 of 240 notes and comments.")                  # slice 8
         self.assertEqual(doms["broken"].shown("app"), "")
         self.assertEqual(doms["recoverable"].shown("stages"),
                          "How long each step took: download 0.5 s · wipe 3.1 s · restore 0.4 s · photos 0.1 s · "
@@ -1617,8 +1619,8 @@ class Shown(unittest.TestCase):
         doms = _shown({"equal": _server(self, state=state),
                        "different": _server(self, state={**state, "app_notes_shown": 238}),
                        "none": _server(self, state={**state, "app_notes_expected": None, "app_notes_shown": None})})
-        self.assertEqual(doms["equal"].shown("app"), "The app opens and shows 240 of 240 notes.")
-        self.assertEqual(doms["different"].shown("app"), "The app shows 238 of 240 notes.")
+        self.assertEqual(doms["equal"].shown("app"), "The app opens and shows 240 of 240 notes and comments.")
+        self.assertEqual(doms["different"].shown("app"), "The app shows 238 of 240 notes and comments.")
         self.assertEqual(doms["none"].shown("app"), "")
         self.assertIn("Not opened in the app.", doms["equal"].shown("photos"))          # until slice 9
         self.assertIn("Code checks that every table has as many rows as when the backup was made, that every photo "
