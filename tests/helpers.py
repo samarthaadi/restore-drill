@@ -72,19 +72,19 @@ def request(method, url, headers=None, timeout=5, data=None):
         return e.code, e.read()
 
 
-def chrome(url, env=None, timeout=60):
+def chrome(url, env=None, timeout=60, budget=4000, flags=()):
     """The DOM of the page at URL once its script ran, from headless Chrome (RD_TEST_CHROME, found by tests/run.sh)
     with a fresh profile. ENV is added to Chrome's environment, for another time zone, say. On an error or a timeout,
     the Chrome started here is ended with its whole process group (never another Chrome), and the error ends with
-    what it said last."""
+    what it said last. BUDGET is how many milliseconds of the page's own time pass; FLAGS go to Chrome too."""
     profile = tempfile.mkdtemp()
     try:
-        argv = [os.environ["RD_TEST_CHROME"], "--headless", "--dump-dom", "--virtual-time-budget=4000",
+        argv = [os.environ["RD_TEST_CHROME"], "--headless", "--dump-dom", f"--virtual-time-budget={budget}",
                 f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check", "--disable-gpu",
                 "--blink-settings=preferredColorScheme=1"]              # light, whatever the computer's setting
         if os.geteuid() == 0:
             argv.append("--no-sandbox")                                  # Chrome refuses root otherwise
-        p = subprocess.Popen(argv + [url], env={**os.environ, **(env or {})}, stdout=subprocess.PIPE,
+        p = subprocess.Popen(argv + list(flags) + [url], env={**os.environ, **(env or {})}, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, start_new_session=True)     # its own process group
         try:
             out, err = p.communicate(timeout=timeout)

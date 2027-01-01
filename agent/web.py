@@ -22,6 +22,7 @@ from common import box, recipe, settings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAGE = os.path.join(ROOT, "web", "page.html")
+PREVIEW = os.path.join(ROOT, "web", "preview.png")        # the picture for link previews (slice 11)
 HEADLINE_KINDS = ("nightly", "second_chance", "manual")      # wipe checks and rehearsals are never the headline
 # The page's words for each check, fixed here: a label from a record never reaches the page.
 LABELS = {"arrived": "The backup arrived", "same_file": "It is the same file that was made",
@@ -305,6 +306,9 @@ def handler(mode):
                 self._send(200, "ok\n")
             elif path == "/api/state":
                 self._answer(200, state())
+            elif path == "/preview.png":
+                with open(PREVIEW, "rb") as f:
+                    self._send(200, f.read(), {"Content-Type": "image/png"})
             elif path == "/api/restore" and mode == "owner":
                 with LOCK:
                     job_id, shown = job.get("id"), job.get("shown", {})
@@ -374,7 +378,7 @@ def handler(mode):
             self._send(405, "Only GET is allowed here.\n", {"Allow": "GET"})
 
         def _send(self, status, text, headers=None):
-            body = text.encode()
+            body = text if isinstance(text, bytes) else text.encode()
             self.send_response(status)
             for key, value in {"Content-Type": "text/plain; charset=utf-8", **(headers or {})}.items():
                 self.send_header(key, value)

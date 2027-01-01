@@ -31,6 +31,8 @@ check() {                          # the public page and its JSON, signed out: n
     done
     if grep -qiE '[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}' <<< "$body"; then echo "FAILED  $path holds an email address"; bad=1; fi
   done
+  out=$(curl -s -o /dev/null -m 30 -w '%{http_code} %{content_type}' "${url%/}/preview.png" 2> /dev/null) || out=000
+  if [ "$out" != "200 image/png" ]; then echo "FAILED  /preview.png did not answer 200 as image/png"; bad=1; fi
   for name in owner restore; do    # both stay behind Fly's sign-in: a stranger gets 401, and nothing else will do
     if [ "$name" = owner ]; then url=${DEPLOY_OWNER_URL:-https://owner--drill-agent--default--$ORG.sprites.app/}
     else url=${DEPLOY_RESTORE_URL:-https://restore--demo-app--default--$ORG.sprites.app/health}; fi
@@ -38,7 +40,7 @@ check() {                          # the public page and its JSON, signed out: n
     if [ "$out" != 401 ]; then echo "FAILED  the $name address answered $out to a signed-out visitor, not 401"; bad=1; fi
   done
   [ "$bad" = 0 ] || stop "the public page shows something it must not, or a private one is open"
-  echo "check     / and /api/state, signed out: nothing private in them; owner and restore refuse a stranger"
+  echo "check     /, /api/state and /preview.png, signed out: nothing private; owner and restore refuse a stranger"
 }
 
 refuse_near_run() {                # the schedules run at 02:00, 05:00 and 06:07 in config.json's zone
