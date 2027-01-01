@@ -66,9 +66,16 @@ deploy_agent() {
 
 deploy_app() {
   send demo-app common app ops
-  fly sprites services restart -o "$ORG" demo-app http
-  fly sprites services restart -o "$ORG" demo-app restore          # repairs a half-done swap as it starts
-  echo "app       code sent, Memos and the restore service restarted"
+  # Under the lock, so no backup or restore starts before both run the new code. restore last: its repair of a
+  # half-done swap waits for the lock, so it starts once this is done.
+  on demo-app flock -w 3600 /home/sprite/rd-app.lock sh -c \
+    '/.sprite/bin/sprite-env services restart http && /.sprite/bin/sprite-env services restart restore' ||
+    stop "the restarts on demo-app failed, or a backup or a restore held its lock. The code was sent; run it again"
+  # sprite-env services always exits 0: only an answer shows that they run again
+  on demo-app timeout 60 sh -c 'until curl -fso /dev/null -m 2 http://127.0.0.1:8080/healthz &&
+    curl -fso /dev/null -m 2 http://127.0.0.1:8090/health; do sleep 1; done' ||
+    stop "Memos or the restore service on demo-app did not answer within 60 seconds of the restart"
+  echo "app       code sent, Memos and the restore service restarted and answering"
 }
 
 fingerprint() {                    # every file that may be sent, as it is now

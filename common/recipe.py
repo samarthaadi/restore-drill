@@ -57,8 +57,15 @@ def run(recipe, db, dump, files, data_dir, on_step):
 
 
 def _file(data_dir, reference):
-    """The photo's file under DATA_DIR. By its name only: the stored path is the live app's folder."""
-    return os.path.join(data_dir, "assets", os.path.basename(reference or ""))
+    """The photo's file under DATA_DIR/assets: the part of REFERENCE after its first /assets/ (or a leading
+    assets/), since the stored path starts with the live app's folder and Memos's path template may add
+    subfolders. None if there is no such part, or it would leave the folder."""
+    reference = reference or ""
+    rest = reference[len("assets/"):] if reference.startswith("assets/") else reference.partition("/assets/")[2]
+    parts = rest.split("/")
+    if not rest or any(p in ("", ".", "..") for p in parts):
+        return None
+    return os.path.join(data_dir, "assets", *parts)
 
 
 def photo_list(rows, data_dir):
@@ -67,7 +74,7 @@ def photo_list(rows, data_dir):
     found = []
     for uid, reference in rows.items():
         path = _file(data_dir, reference)
-        if os.path.isfile(path):
+        if path and os.path.isfile(path):
             found.append({"id": uid, "bytes": os.path.getsize(path), "sha256": pg.sha256(path)})
         else:
             found.append({"id": uid, "bytes": None, "sha256": None})
@@ -88,7 +95,7 @@ def check_files(db, data_dir, photos):
     missing = damaged = 0
     for p in photos:
         path = _file(data_dir, rows.get(p["id"]))
-        if p["id"] not in rows or p.get("sha256") is None or not os.path.isfile(path):
+        if p["id"] not in rows or p.get("sha256") is None or not path or not os.path.isfile(path):
             missing += 1
         elif os.path.getsize(path) != p.get("bytes") or pg.sha256(path) != p["sha256"]:
             damaged += 1

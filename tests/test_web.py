@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -382,6 +383,7 @@ class RestoreStandIn:
         self.progress = {"state": "running", "step": "download", "steps": [{"name": "download", "seconds": 1.2}],
                          "error": None, "live_untouched": True}
         self.progress_status, self.health, self.slow_s = 200, [], 0        # health: statuses of the first /health
+        self.cut = False                  # True: answers to POST /restore and GET /restore/.. are cut short
         stand_in = self
 
         class Handler(helpers.Quiet):
@@ -390,13 +392,13 @@ class RestoreStandIn:
                 stand_in.posted.append((self.path, body))
                 time.sleep(stand_in.slow_s)
                 answer = stand_in.start[1] if stand_in.start[1] is not None else {"job_id": body.get("job_id")}
-                self.send(stand_in.start[0], json.dumps(answer).encode())
+                self.send(stand_in.start[0], json.dumps(answer).encode(), stand_in.cut)
 
             def do_GET(self):
                 stand_in.asked.append(self.path)
                 if self.path == "/health":
                     return self.send(stand_in.health.pop(0) if stand_in.health else 200, b'{"ok": true}')
-                self.send(stand_in.progress_status, json.dumps(stand_in.progress).encode())
+                self.send(stand_in.progress_status, json.dumps(stand_in.progress).encode(), stand_in.cut)
         self.url = f"http://127.0.0.1:{helpers.serve(test, Handler).server_port}"
         helpers.use(test, {"RD_RESTORE_URL": self.url})
 
@@ -459,27 +461,46 @@ class Owner(unittest.TestCase):
         self.assertEqual(json.loads(helpers.get(self.url + "/api/state")[1])["verdict"], "recoverable")
         self.assertEqual(helpers.get(self.url + "/healthz")[0], 200)
 
+    def settled(self, url=None):
+        """What GET /api/restore shows once the press is no longer being asked for."""
+        for _ in range(200):
+            shown = self.progress(url)
+            if shown.get("state") != "asking":
+                return shown
+            time.sleep(0.05)
+        self.fail("still asking")
+
+    def finish(self):
+        """The restore service says the last restore is done, and the page has seen it."""
+        self.restore.progress = {**self.restore.progress, "state": "done"}
+        self.assertEqual(self.settled()["state"], "done")
+
     def test_restore(self):
         self.record()
         status, answer = self.post("/api/restore")
         self.assertEqual(status, 202, answer)
+        self.assertEqual(self.settled()["state"], "running")
         [(path, sent)] = self.restore.posted
         sent = dict(sent)
         self.assertRegex(sent.pop("job_id"), r"^[0-9a-f]{16}$")      # made by the agent, at random
         self.assertEqual((path, sent), ("/restore", {
             "backup_id": GOOD_RECORD["backup_id"], "dump_sha256": "a" * 64, "files_sha256": "b" * 64,
             "recipe": helpers.DEFAULT_RECIPE, "expected": {"tables": GOOD_RECORD["tables"]}}))   # no recipe: the default
+        self.finish()
         self.assertEqual(self.post("/api/restore")[0], 202)
+        self.settled()
         self.assertNotEqual(self.restore.posted[1][1]["job_id"], self.restore.posted[0][1]["job_id"])
 
     def test_read_from_box_when_pressed(self):
         self.record()
         self.assertEqual(self.post("/api/restore")[0], 202)
+        self.finish()
         person = {**helpers.DEFAULT_RECIPE, "origin": "person"}
         newer = {**GOOD_RECORD, "backup_id": "2027-01-01T020003Z", "taken_at": "2027-01-01T02:00:03Z",
                  "dump_sha256": "c" * 64, "recipe": person}
         self.record("2027-01-01T050002Z.json", newer)
         self.assertEqual(self.post("/api/restore")[0], 202)
+        self.settled()
         sent = self.restore.posted[-1][1]
         self.assertEqual((sent["backup_id"], sent["dump_sha256"], sent["recipe"]), (newer["backup_id"], "c" * 64, person))
 
@@ -512,13 +533,17 @@ class Owner(unittest.TestCase):
             self.assertEqual(self.post("/api/restore", raw=raw)[0], 400, raw)
         self.assert_nothing_done()
 
-    def refused(self):
+    def refused(self, sent=False):
+        """The press is answered at once; the refusal then shows in GET /api/restore."""
         status, answer = self.post("/api/restore")
-        self.assertGreaterEqual(status, 400)
-        self.assertIsInstance(answer.get("error"), str)
-        self.assertTrue(answer["error"])
-        self.assertEqual(self.restore.posted, [])
-        return answer["error"]
+        self.assertEqual(status, 202, answer)
+        shown = self.settled()
+        self.assertEqual((shown["state"], shown["live_untouched"]), ("error", True), shown)
+        self.assertIsInstance(shown.get("error"), str)
+        self.assertTrue(shown["error"])
+        if not sent:
+            self.assertEqual(self.restore.posted, [])
+        return shown["error"]
 
     def test_no_record_unreadable_or_box_down(self):
         words = [self.refused()]                                   # no record at all
@@ -533,80 +558,183 @@ class Owner(unittest.TestCase):
     def test_a_restore_already_running(self):
         self.record()
         self.restore.start = (409, {})
-        status, answer = self.post("/api/restore")
-        self.assertEqual(status, 409)
-        self.assertTrue(answer["error"])
+        self.assertEqual(self.refused(sent=True), "A restore or a backup is already running on the notes app.")
 
     def test_the_restore_service_does_not_answer(self):
         self.record()
         helpers.use(self, {"RD_RESTORE_URL": f"http://127.0.0.1:{helpers.free_port()}"})
-        status, answer = self.post("/api/restore")
-        self.assertGreaterEqual(status, 500)
-        self.assertTrue(answer["error"])
-        self.assertEqual(json.loads(helpers.get(self.url + "/api/restore")[1]).get("state"), None)
+        self.assertIn("Nothing was sent", self.refused())
 
-    def progress(self):
-        status, body = helpers.get(self.url + "/api/restore")
+    def progress(self, url=None):
+        status, body = helpers.get((url or self.url) + "/api/restore")
         self.assertEqual(status, 200)
         return json.loads(body)
 
     def test_progress(self):
-        self.assertIsNone(self.progress().get("state"))            # nothing asked yet
+        self.assertEqual(self.progress(), {})                       # nothing asked yet
         self.record()
         self.post("/api/restore")
         self.restore.progress = {**self.restore.progress, "data_dir": "/home/sprite/memos-data", "db": "memos_restore_x"}
-        shown = self.progress()
+        shown = self.settled()
         self.assertEqual(shown, {"state": "running", "step": "download", "steps": [{"name": "download", "seconds": 1.2}],
                                  "error": None, "live_untouched": True})
         self.assertEqual(self.restore.asked[-1], "/restore/" + self.restore.posted[-1][1]["job_id"])
-        fixed = "The backup in Box is not the one that was proven."
-        self.restore.progress = {**self.restore.progress, "state": "error", "error": fixed}
-        self.assertEqual(self.progress()["error"], fixed)
-        self.restore.progress = {**self.restore.progress, "error": "Traceback: /home/sprite/memos-data heliotrope-ledger"}
-        error = self.progress()["error"]
-        self.assertTrue(error)
-        for private in ("Traceback", "/home", "heliotrope"):
-            self.assertNotIn(private, error)
         self.restore.progress = {"state": "<b>", "steps": "x", "live_untouched": "yes"}
         odd = self.progress()
         self.assertNotIn("<b>", json.dumps(odd))
         self.assertIsNot(odd.get("live_untouched"), True)          # never claimed without an answer that says so
+        self.restore.progress = {**shown, "state": "error", "error": "Traceback: /home/sprite/memos-data heliotrope-ledger"}
+        error = self.progress()["error"]
+        self.assertTrue(error)
+        for private in ("Traceback", "/home", "heliotrope"):
+            self.assertNotIn(private, error)
+        fixed = "The backup in Box is not the one that was proven."      # a new restore: the last one has ended
+        self.restore.progress = {**shown, "state": "error", "error": fixed}
+        self.post("/api/restore")
+        self.assertEqual(self.settled()["error"], fixed)
 
     def test_it_wakes_the_notes_app_first(self):
         self.record()
         self.restore.health = [503, 503]                          # waking up
         self.assertEqual(self.post("/api/restore")[0], 202)
-        self.assertEqual(self.restore.asked, ["/health"] * 3)       # asked until it answered, then the restore
-        self.assertEqual(len(self.restore.posted), 1)
+        self.settled()
+        self.assertEqual(self.restore.asked[:4], ["/health"] * 3 + ["/restore/" + self.restore.posted[0][1]["job_id"]])
+        self.assertEqual(len(self.restore.posted), 1)             # asked until it answered, then the restore
 
     def test_it_does_not_wake(self):
         self.record()
         self.restore.health = [503] * 1000
-        status, answer = self.post("/api/restore")
-        self.assertGreaterEqual(status, 500)
-        self.assertIn("Nothing was sent", answer["error"])
-        self.assertEqual(self.restore.posted, [])
+        self.assertIn("Nothing was sent", self.refused())
 
     def test_a_slow_answer_may_have_started_it(self):
         self.record()
         helpers.use(self, {"RD_HTTP_TIMEOUT_S": "0.3"})
         self.restore.slow_s = 1
-        status, answer = self.post("/api/restore")
-        self.assertEqual((status, answer), (504, {"error": "The notes app did not answer in time. "
-                                                           "The restore may have started."}))
-        self.assertEqual(self.progress()["state"], "running")         # and the page goes on asking
+        self.assertEqual(self.post("/api/restore")[0], 202)
+        self.assertEqual(self.settled()["state"], "running")          # and the page goes on asking
         self.assertEqual(self.restore.asked[-1], "/restore/" + self.restore.posted[0][1]["job_id"])
+
+    def test_a_server_error_or_a_cut_answer_may_have_started_it(self):
+        self.record()
+        for start, cut in (((500, {}), False), ((502, {}), False), ((202, None), True)):
+            with self.subTest(start=start, cut=cut):
+                self.restore.start, self.restore.cut = start, cut
+                self.restore.progress = {**self.restore.progress, "state": "running"}
+                self.assertEqual(self.post("/api/restore")[0], 202)
+                self.restore.cut = False
+                self.assertEqual(self.settled()["state"], "running")
+                self.assertEqual(self.restore.asked[-1], "/restore/" + self.restore.posted[-1][1]["job_id"])
+                self.finish()
+
+    def test_a_cut_progress_answer_is_no_answer(self):
+        self.record()
+        self.post("/api/restore")
+        self.settled()
+        self.restore.cut = True
+        self.assertEqual(self.progress()["state"], None)              # the page keeps asking
+        self.restore.cut = False
+        self.assertEqual(self.progress()["state"], "running")
 
     def test_a_job_the_service_no_longer_knows(self):
         self.record()
         self.post("/api/restore")
+        self.settled()
         self.restore.progress_status = 404                           # the service was restarted
-        self.assertEqual(self.progress(), {"state": "unknown", "step": None, "steps": [], "live_untouched": False,
-                                           "error": "The restore was interrupted. If a swap had begun, it was undone."})
+        self.assertEqual(self.progress(), {
+            "state": "unknown", "step": None, "steps": [], "live_untouched": False,
+            "error": "The restore service was restarted, so the result is not known. Open the notes app to see. "
+                     "If a swap was half done, it was undone."})
+
+    def blocked(self):
+        """Holds every read of last-good until the returned event is set."""
+        release, real = threading.Event(), ledger.last_good
+
+        def last_good():
+            release.wait(30)
+            return real()
+        patcher = mock.patch.object(ledger, "last_good", last_good)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(release.set)
+        return release
+
+    def test_the_press_is_answered_at_once(self):
+        # Fly cuts a request at 100 s, and reading Box may take 15 minutes: the press only starts the asking
+        self.record()
+        release = self.blocked()
+        self.assertEqual(self.post("/api/restore"), (202, {}))
+        self.assertEqual(self.progress(), {"state": "asking", "step": None, "steps": [], "error": None,
+                                           "live_untouched": True})
+        self.assertEqual(self.restore.posted, [])
+        release.set()
+        self.assertEqual(self.settled()["state"], "running")
+        self.assertEqual(len(self.restore.posted), 1)
+
+    def test_one_at_a_time(self):
+        self.record()
+        release = self.blocked()
+        self.post("/api/restore")
+        for _ in range(2):                                           # while asking, then while running
+            status, answer = self.post("/api/restore")
+            self.assertEqual(status, 409)
+            self.assertTrue(answer["error"])
+            release.set()
+            self.settled()
+        self.assertEqual(len(self.restore.posted), 1)
+        self.finish()
+        self.assertEqual(self.post("/api/restore")[0], 202)
+
+    def test_too_late_to_send(self):
+        self.record()
+        self.restore.health = [503] * 8                              # 0.4 s of waking
+        with mock.patch.object(web, "SEND_BY_S", 0.2):
+            self.assertEqual(self.refused(), "This took too long, so nothing was sent. Press Restore again.")
+
+    def restarted(self):
+        """The owner service started again, with the same folder."""
+        return f"http://127.0.0.1:{helpers.serve(self, web.handler('owner')).server_port}"
+
+    def test_a_result_is_kept(self):
+        self.record()
+        self.post("/api/restore")
+        self.finish()
+        asked = len(self.restore.asked)
+        self.restore.progress_status = 404                           # the restore service was restarted since
+        self.assertEqual(self.progress()["state"], "done")           # never asked again
+        self.assertEqual(self.progress(self.restarted())["state"], "done")     # also after a restart of the page
+        self.assertEqual(len(self.restore.asked), asked)
+
+    def test_a_running_restore_survives_a_restart_of_the_page(self):
+        self.record()
+        self.post("/api/restore")
+        self.settled()
+        url = self.restarted()
+        self.assertEqual(self.progress(url)["state"], "running")
+        self.assertEqual(self.restore.asked[-1], "/restore/" + self.restore.posted[0][1]["job_id"])
+        self.assertEqual(self.post("/api/restore")[0], 409)          # still one at a time
+
+    def test_the_page_restarted_while_asking(self):
+        self.record()
+        release = self.blocked()
+        self.post("/api/restore")
+        shown = self.progress(self.restarted())
+        self.assertEqual(shown, {"state": "unknown", "step": None, "steps": [], "live_untouched": False,
+                                 "error": "The page was restarted before the restore was sent, or just after. "
+                                          "Open the notes app to see."})
+        release.set()
+        self.settled()                                                # the old one ends before the test does
+
+    def test_an_unreadable_record_of_the_last_restore(self):
+        for data in (b"{", b"[]", b'{"id": "x"}', b'{"id": 5, "shown": {"state": "done"}}'):
+            with self.subTest(data):
+                with open(os.path.join(settings.BASE, "restore.json"), "wb") as f:
+                    f.write(data)
+                self.assertEqual(self.progress(self.restarted()), {})
 
     def test_the_service_stops_answering(self):
         self.record()
         self.post("/api/restore")
+        self.settled()
         helpers.use(self, {"RD_RESTORE_URL": f"http://127.0.0.1:{helpers.free_port()}"})
         shown = self.progress()
         self.assertIn("state", shown)                               # {} would mean nothing was asked
@@ -697,6 +825,8 @@ elif "flock" in args:
         with open(told("change_on_lock", ""), "a") as f:
             f.write("# changed while waiting\n")
     sys.exit(int(told("app_lock" if "/home/sprite/rd-app.lock" in args else "lock", "0")))
+elif "timeout" in args:                          # the notes app answers after its restarts
+    sys.exit(int(told("app_health", "0")))
 elif args[:2] == ["sprites", "url"]:
     print(told("url", ""))
 elif args[:3] == ["sprites", "automations", "get"]:
@@ -789,7 +919,7 @@ class Deploy(Ops):
         self.assertLess(lock, first_send)
         for words in ("common.settings set model test-model-x", "common.settings set usd_in 3",
                       "common.settings set usd_out 15", "services restart -o acme-test-org drill-agent http",
-                      "services restart -o acme-test-org demo-app http", "checkpoint create"):
+                      "services restart http && /.sprite/bin/sprite-env services restart restore", "checkpoint create"):
             self.assertTrue(any(words in s for s in said), words)
         self.assertFalse(any("install.sh" in s for s in said))     # the bench has no internet
         self.assertEqual(calls[-1][:2], ["sprites", "url"])         # it ends with the check
@@ -866,7 +996,7 @@ class Deploy(Ops):
                 self.assertEqual(self.deploy(what), 0, self.output)
                 calls = self.calls()
                 locks = [i for i, c in enumerate(calls) if "flock" in c and "/home/sprite/rd-app.lock" in c]
-                self.assertEqual(len(locks), 1 if waits else 0)
+                self.assertEqual(len(locks), 2 if waits else 0)         # the wait, then the restarts under it
                 if waits:
                     self.assertEqual(calls[locks[0]][calls[locks[0]].index("-s") + 1], "demo-app")
                     first_send = next(i for i, c in enumerate(calls) if "--stdin" in c and "demo-app" in c)
@@ -952,7 +1082,13 @@ class NewServices(Ops):
     """Slice 4: deploy.sh restarts owner and restore with the new code, and checks that both refuse a stranger."""
 
     def restarted(self):
-        return [c[-2:] for c in self.calls() if c[:3] == ["sprites", "services", "restart"]]
+        found = []
+        for c in self.calls():
+            if c[:3] == ["sprites", "services", "restart"]:
+                found.append(c[-2:])
+            elif c[:2] == ["sprites", "exec"] and "flock" in c:          # on demo-app, under its lock
+                found += [[c[c.index("-s") + 1], name] for name in re.findall(r"services restart (\w+)", c[-1])]
+        return found
 
     def test_restarts(self):
         for what, expected in (("all", [["drill-agent", "http"], ["drill-agent", "owner"], ["demo-app", "http"],
@@ -964,6 +1100,29 @@ class NewServices(Ops):
                     os.remove(os.path.join(self.fly, "log"))
                 self.assertEqual(self.deploy(what), 0, self.output)
                 self.assertEqual(sorted(self.restarted()), sorted(expected))
+
+    def test_the_notes_app_restarts_under_its_lock(self):
+        # a backup or a restore that started between the code and the restarts would be cut short
+        self.assertEqual(self.deploy("app"), 0, self.output)
+        calls = self.calls()
+        sent = next(i for i, c in enumerate(calls) if "--stdin" in c and "demo-app" in c)
+        [held] = [i for i, c in enumerate(calls) if "/home/sprite/rd-app.lock" in c and i > sent]
+        self.assertEqual(calls[held][calls[held].index("-s") + 1], "demo-app")
+        self.assertEqual(calls[held][calls[held].index("--") + 1:], [
+            "flock", "-w", "3600", "/home/sprite/rd-app.lock", "sh", "-c",
+            "/.sprite/bin/sprite-env services restart http && /.sprite/bin/sprite-env services restart restore"])
+        self.assertFalse(any(c[:3] == ["sprites", "services", "restart"] and "demo-app" in c for c in calls))
+        [answered] = [i for i, c in enumerate(calls) if "http://127.0.0.1:8080/healthz" in " ".join(c)]
+        self.assertGreater(answered, held)
+        self.assertIn("http://127.0.0.1:8090/health", " ".join(calls[answered]))
+        self.assertEqual(calls[answered][calls[answered].index("-s") + 1], "demo-app")
+
+    def test_the_notes_app_must_answer_after_the_restarts(self):
+        # the exit code of sprite-env services says nothing: only an answer does
+        self.tell("app_health", "1")
+        self.assertEqual(self.deploy("app"), 1)
+        self.assertIn("did not answer", self.output)
+        self.assertFalse(any(c[:2] == ["sprites", "url"] for c in self.calls()))        # no check after it
 
     def test_both_refuse_a_stranger(self):
         self.assertEqual(self.ops("deploy.sh", "check"), 0, self.output)

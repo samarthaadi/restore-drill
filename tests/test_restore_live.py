@@ -801,6 +801,28 @@ class TheApp(Live):
         self.assert_old_side()
         self.assertEqual(self.app.asked[-1], ("start", "http"))    # the TERM may land later: nobody else would start it
 
+    def test_memos_already_stopped(self):
+        # measured live: the exit code of sprite-env services says nothing. Only the Memos process counts.
+        self.app.stop_now()
+        self.app.stop_fails = True
+        self.assertEqual(self.restore()["state"], "done")
+        self.assert_new_side()
+
+    def test_a_stop_that_exits_non_zero_but_lands_later(self):
+        real = self.app.service
+
+        def service(what):
+            if what != "stop":
+                return real(what)
+            timer = threading.Timer(0.5, self.app.stop_now)          # the TERM lands after the command returned 1
+            timer.daemon = True
+            timer.start()
+            return False
+        self.app.service = service
+        self.restore()
+        time.sleep(1)
+        self.assertTrue(self.app.answering())                        # Memos is not left stopped
+
     def test_started_again_when_the_stop_never_takes_effect(self):
         self.app.stop_delay = None
         self.restore()
@@ -951,6 +973,15 @@ class Destroy(Live):
         self.prove()
         self.assertEqual(self.destroy("database", "--yes-really"), 0, self.said)
         self.databases = self.names()
+        self.assertEqual(self.restore()["state"], "done")
+        self.assert_new_side()
+
+    def test_memos_gone_after_the_database(self):
+        self.prove()
+        self.assertEqual(self.destroy("database", "--yes-really"), 0, self.said)
+        self.databases = self.names()
+        self.app.stop_now()                                          # without its database Memos exits
+        self.app.stop_fails = True
         self.assertEqual(self.restore()["state"], "done")
         self.assert_new_side()
 

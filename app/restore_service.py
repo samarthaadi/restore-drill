@@ -218,10 +218,11 @@ def _close(db):
 
 
 def stop_app(job):
-    # Live, the stop command returns at once and Memos goes on answering for a while: wait until it is gone.
-    if not _service("stop"):
-        raise Stop("stop")
-    job.live_untouched = False
+    # Live, the stop command only queues the stop and always exits 0, also when Memos is already stopped, and
+    # Memos goes on answering for a while: only its process counts. As _stop(), but a stop that was accepted
+    # may still land, so the live app counts as touched.
+    if _service("stop"):
+        job.live_untouched = False
     if not _wait(lambda: not _running(), settings.MEMOS_STOP_S):
         raise Stop("stop")
     job.stopped = True

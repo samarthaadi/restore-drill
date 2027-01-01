@@ -3,6 +3,7 @@ python3 -m agent.web owner 8081, behind Fly's sign-in, which also has the Restor
 import argparse
 import hmac
 import html
+import http.client
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -130,16 +132,26 @@ TOKEN = secrets.token_urlsafe(32)        # the owner page carries it; new each t
 OWNER = re.compile(r"\{\{owner\}\}(.*?)\{\{/owner\}\}", re.S)       # the owner's parts of the page
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STEP_NAMES = ("start", "download", "restore", "restore_db", "unpack_files", "checks", "swap")
+FINAL = ("done", "error", "unknown")      # never asked again
+SEND_BY_S = 120                           # after this long since the press, nothing is sent: the owner gave up
 FAILED = "The restore failed."
-INTERRUPTED = "The restore was interrupted. If a swap had begun, it was undone."
+BUSY = "A restore is already running. Wait for its result."
+RESTARTED = ("The restore service was restarted, so the result is not known. Open the notes app to see. "
+             "If a swap was half done, it was undone.")
+PAGE_RESTARTED = "The page was restarted before the restore was sent, or just after. Open the notes app to see."
+REFUSALS = {"none": "No backup has been proven yet, so there is nothing to restore. Nothing was sent.",
+            "unreadable": "The last good record in Box can't be read. Nothing was sent.",
+            "box": "Box can't be reached right now. Nothing was sent.",
+            "busy": "A restore or a backup is already running on the notes app.",
+            "asleep": "The restore service on the notes app did not answer. Nothing was sent.",
+            "refused": "The restore service on the notes app did not answer.",
+            "late": "This took too long, so nothing was sent. Press Restore again."}
+WORDS = {FAILED, RESTARTED, PAGE_RESTARTED, *REFUSALS.values(), *recipe.ERRORS.values()}   # all a job may say
+LOCK = threading.RLock()                 # the owner's last restore: one press at a time, and its record
 
 
 class Refused(Exception):
-    """Restore was not asked for. STATUS is the owner page's answer, and the message its fixed words."""
-
-    def __init__(self, status, words):
-        super().__init__(words)
-        self.status = status
+    """Restore was not asked for: the demo-app service was sent nothing, or refused it. The message is fixed words."""
 
 
 def _demo(method, path, body=None):
@@ -152,65 +164,120 @@ def _demo(method, path, body=None):
     except urllib.error.HTTPError as e:
         with e:
             return e.code, e.read()
-    except OSError:
+    except (OSError, http.client.HTTPException):         # also an answer cut short
         return None, b""
 
 
-def ask_restore(last_good, job_id):
+def ask_restore(last_good, job_id, pressed):
     """Asks demo-app to restore the backup of LAST_GOOD, the record just read from Box, with exactly its hashes,
-    recipe and counts, as the job JOB_ID. Wakes the service first. Refused if it was not started; status 504 if
-    it may have been."""
+    recipe and counts, as the job JOB_ID. Wakes the service first, and sends nothing if the press (PRESSED, a
+    time.monotonic()) is more than SEND_BY_S ago. Refused if it was not started. No answer or a 5xx: it may run."""
     deadline = time.monotonic() + settings.WAKE_PATIENCE_S
     while _demo("GET", "/health")[0] != 200:
         if time.monotonic() > deadline:
-            raise Refused(502, "The restore service on the notes app did not answer. Nothing was sent.")
+            raise Refused(REFUSALS["asleep"])
         time.sleep(settings.POLL_S)
+    if time.monotonic() - pressed > SEND_BY_S:
+        raise Refused(REFUSALS["late"])
     body = json.dumps({"backup_id": last_good["backup_id"], "dump_sha256": last_good["dump_sha256"],
                        "files_sha256": last_good["files_sha256"], "recipe": last_good.get("recipe", recipe.DEFAULT),
                        "expected": {"tables": last_good["tables"]}, "job_id": job_id}).encode()
     status, _ = _demo("POST", "/restore", body)
-    if status is None:
-        raise Refused(504, "The notes app did not answer in time. The restore may have started.")
     if status == 409:
-        raise Refused(409, "A restore or a backup is already running on the notes app.")
-    if status != 202:
-        raise Refused(502, "The restore service on the notes app did not answer.")
+        raise Refused(REFUSALS["busy"])
+    if status is not None and status != 202 and status < 500:
+        raise Refused(REFUSALS["refused"])
 
 
-def restore_progress(job_id):
-    """The job's progress, each part checked or made of fixed words. Parts that can't be read are None."""
-    status, body = _demo("GET", f"/restore/{job_id}")
-    if status == 404:                         # the service was restarted: its start repaired any half-done swap
-        return {"state": "unknown", "step": None, "steps": [], "error": INTERRUPTED, "live_untouched": False}
-    try:
-        answer = _dict(json.loads(body)) if status == 200 else {}
-    except ValueError:
-        answer = {}
+def _shown(state, error=None, live_untouched=False):
+    return {"state": state, "step": None, "steps": [], "error": error, "live_untouched": live_untouched}
+
+
+def _clean(answer, states):
+    """ANSWER with each part checked or made of fixed words. Parts that can't be read are None."""
+    answer = _dict(answer)
     steps = answer.get("steps") if isinstance(answer.get("steps"), list) else []
     error = answer.get("error")
-    return {"state": answer.get("state") if answer.get("state") in ("running", "done", "error") else None,
+    return {"state": answer.get("state") if answer.get("state") in states else None,
             "step": answer.get("step") if answer.get("step") in STEP_NAMES else None,
             "steps": [{"name": s["name"], "seconds": _number(s.get("seconds"))} for s in steps
                       if isinstance(s, dict) and s.get("name") in STEP_NAMES],
-            "error": None if error is None else error if error in recipe.ERRORS.values() else FAILED,
+            "error": None if error is None else error if error in WORDS else FAILED,
             "live_untouched": answer.get("live_untouched") is True}
 
 
-def _restore(job_id):
+def restore_progress(job_id):
+    """The job's progress, as the restore service says it."""
+    status, body = _demo("GET", f"/restore/{job_id}")
+    if status == 404:                         # the service was restarted: its start repaired any half-done swap
+        return _shown("unknown", RESTARTED)
+    try:
+        answer = json.loads(body) if status == 200 else {}
+    except ValueError:
+        answer = {}
+    return _clean(answer, ("running", "done", "error"))
+
+
+def _restore(job_id, pressed):
     """Asks for the restore JOB_ID, or Refused. It uses the record in Box, read now, never the page's copy."""
     try:
         record = ledger.last_good()
         if record is None:
-            raise Refused(409, "No backup has been proven yet, so there is nothing to restore. Nothing was sent.")
-        ask_restore(record, job_id)
+            raise Refused(REFUSALS["none"])
+        ask_restore(record, job_id, pressed)
     except ledger.LastGoodUnreadable:
-        raise Refused(409, "The last good record in Box can't be read. Nothing was sent.")
+        raise Refused(REFUSALS["unreadable"])
     except box.BoxError:
-        raise Refused(503, "Box can't be reached right now. Nothing was sent.")
+        raise Refused(REFUSALS["box"])
+
+
+def _job_path():
+    return os.path.join(settings.BASE, "restore.json")
+
+
+def _load():
+    """The owner's last restore, as the last start of this service left it: {"id", "shown"}, or {}. One that
+    was still being asked for may have been sent or not."""
+    try:
+        with open(_job_path()) as f:
+            saved = json.load(f)
+        if not (isinstance(saved["id"], str) and isinstance(saved["shown"], dict)):
+            return {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    shown = _clean(saved["shown"], ("asking", "running") + FINAL)
+    if shown["state"] is None:
+        return {}
+    job = {"id": saved["id"], "shown": shown}
+    if shown["state"] == "asking":
+        job["shown"] = _shown("unknown", PAGE_RESTARTED)
+        settings.write_json(_job_path(), job)
+    return job
+
+
+def _keep(job, job_id, shown):
+    """SHOWN is now what is known of the job JOB_ID, also after a restart of this service. A final state stays."""
+    with LOCK:
+        if job.get("id") == job_id and job["shown"]["state"] not in FINAL:
+            job["shown"] = shown
+            settings.write_json(_job_path(), job)
+
+
+def _ask(job, job_id, pressed):
+    """In the background, so the press is answered at once: Box may take minutes, and Fly ends a request at 100 s."""
+    try:
+        _restore(job_id, pressed)
+        shown = _shown("running")
+    except Refused as e:
+        shown = _shown("error", str(e), live_untouched=True)
+    except Exception as e:                                 # it may have been sent: say nothing about the live app
+        print(f"restore {job_id}: {e!r}", file=sys.stderr, flush=True)
+        shown = _shown("error", FAILED)
+    _keep(job, job_id, shown)
 
 
 def handler(mode):
-    job = {}                                  # the owner's last restore
+    job = _load() if mode == "owner" else {}  # the owner's last restore
 
     class Handler(BaseHTTPRequestHandler):
         timeout = settings.REQUEST_TIMEOUT_S
@@ -222,7 +289,12 @@ def handler(mode):
             elif path == "/api/state":
                 self._send(200, json.dumps(state(), allow_nan=False), {"Content-Type": "application/json"})
             elif path == "/api/restore" and mode == "owner":
-                shown = restore_progress(job["id"]) if "id" in job else {}
+                with LOCK:
+                    job_id, shown = job.get("id"), job.get("shown", {})
+                if shown.get("state") not in (None, "asking") + FINAL:     # running: ask the restore service
+                    shown = restore_progress(job_id)
+                    if shown["state"]:
+                        _keep(job, job_id, shown)
                 self._send(200, json.dumps(shown, allow_nan=False), {"Content-Type": "application/json"})
             elif path == "/":
                 with open(PAGE) as f:
@@ -264,13 +336,12 @@ def handler(mode):
             if not (isinstance(body, dict) and body.get("type_name") == "memos"):
                 return self._answer(400, {"error": "Type memos to restore."})
             job_id = secrets.token_hex(8)
-            try:
-                _restore(job_id)
-            except Refused as e:
-                if e.status == 504:           # it may run: the page asks for its progress
-                    job["id"] = job_id
-                return self._answer(e.status, {"error": str(e)})
-            job["id"] = job_id
+            with LOCK:
+                if job.get("shown", {}).get("state") in ("asking", "running"):
+                    return self._answer(409, {"error": BUSY})
+                job.update(id=job_id, shown=_shown("asking", live_untouched=True))
+                settings.write_json(_job_path(), job)
+            threading.Thread(target=_ask, args=(job, job_id, time.monotonic()), daemon=True).start()
             self._answer(202, {})
 
         def _answer(self, status, answer):

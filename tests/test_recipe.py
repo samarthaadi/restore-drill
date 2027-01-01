@@ -1,7 +1,9 @@
 """Slice 4: the recipe, a closed list of steps, used by the bench and the live restore alike; and the photo files."""
+import base64
 import copy
 import hashlib
 import os
+import re
 import shutil
 import tarfile
 import unittest
@@ -194,6 +196,75 @@ class Archive(Backup):
             pass
         self.run_recipe()
         self.assertEqual(recipe.check_files(self.db, self.data, self.manifest["photos"])["status"], "fail")
+
+
+class PathTemplates(unittest.TestCase):
+    """Memos's path template is a setting. Measured with the real Memos: the reference is the data folder, then the
+    template, e.g. <data>/assets/2027/01/1798795209_p.png, <data>/assets/assets/p.png, <data>/photos/p.png."""
+
+    def setUp(self):
+        from common import memos
+        helpers.postgres(self)
+        self.live_db, self.live = helpers.fresh_db(self), os.path.join(helpers.workdir(self), "memos-data")
+        with mock.patch.object(settings, "MEMOS", os.environ["RD_TEST_MEMOS"]):
+            copy = memos.start(self.live_db, self.live, helpers.free_port())
+        try:
+            helpers.memos_call(copy.url, "POST", "/api/users", {"username": "owner", "password": "pw-templates1",
+                                                                "displayName": "Owner"})
+            token = hashlib.sha256(helpers.TOKEN.encode()).hexdigest()
+            helpers.sql("INSERT INTO user_setting (user_id, key, value) VALUES (1, 'PERSONAL_ACCESS_TOKENS', "
+                        f"'{{\"tokens\": [{{\"tokenId\": \"t\", \"tokenHash\": \"{token}\", \"description\": \"t\"}}]}}')",
+                        self.live_db)
+            for n, template in enumerate(("assets/{timestamp}_{uuid}_{filename}", "assets/{year}/{month}/{filename}",
+                                          "assets/assets/{filename}", "photos/{filename}")):
+                helpers.memos_call(copy.url, "PATCH", "/api/instance/settings/STORAGE", {
+                    "name": "instance/settings/STORAGE",
+                    "storageSetting": {"storageType": "LOCAL", "filepathTemplate": template}})
+                helpers.memos_call(copy.url, "POST", "/api/attachments", {
+                    "filename": f"photo-{n}.png", "type": "image/png",
+                    "content": base64.b64encode(helpers.png(n)).decode()})
+        finally:
+            memos.stop(copy)
+        helpers.use(self, {"RD_MEMOS_DATA": self.live, "RD_MEMOS": os.environ["RD_TEST_MEMOS"]})
+        self.work = helpers.workdir(self)
+        self.manifest = backup.make(self.work, self.live_db)
+        self.db, self.data = helpers.fresh_db(self), os.path.join(helpers.workdir(self), "restored")
+        recipe.run(DEFAULT, self.db, os.path.join(self.work, "memos.dump"), os.path.join(self.work, "files.tar.gz"),
+                   self.data, lambda *a: None)
+
+    def reference(self, n):
+        return helpers.sql(f"SELECT reference FROM attachment WHERE filename = 'photo-{n}.png'", self.live_db).strip()
+
+    def test_as_memos_stores_them(self):
+        self.assertRegex(self.reference(0), "^" + re.escape(self.live) + r"/assets/\d+_[0-9a-f-]{36}_photo-0\.png$")
+        self.assertRegex(self.reference(1), "^" + re.escape(self.live) + r"/assets/\d{4}/\d\d/photo-1\.png$")
+        self.assertTrue(self.reference(2).endswith("/memos-data/assets/assets/photo-2.png"), self.reference(2))
+        self.assertTrue(self.reference(3).endswith("/memos-data/photos/photo-3.png"), self.reference(3))
+
+    def test_in_subfolders(self):
+        listed = {p["id"]: p for p in self.manifest["photos"]}
+        uid = lambda n: helpers.sql(f"SELECT uid FROM attachment WHERE filename = 'photo-{n}.png'", self.live_db).strip()
+        for n in range(3):                                          # everything under assets/ is in the backup
+            self.assertIsNotNone(listed[uid(n)]["sha256"], n)
+        self.assertIsNone(listed[uid(3)]["sha256"])                 # outside assets/: not in the backup, missing
+        found = recipe.check_files(self.db, self.data, self.manifest["photos"])
+        self.assertEqual((found["status"], found["expected"], found["actual"]), ("fail", 4, 3), found)
+        without = [p for p in self.manifest["photos"] if p["id"] != uid(3)]
+        self.assertEqual(recipe.check_files(self.db, self.data, without)["status"], "pass")
+
+    def test_nothing_outside_the_folder(self):
+        [photo] = [p for p in self.manifest["photos"] if p["sha256"]][:1]
+        with open(os.path.join(self.data, "assets", "outside.png"), "wb") as f:   # the right bytes, in the wrong place
+            f.write(b"x")
+        for reference in ("/x/assets/../assets/outside.png", "/x/assets/a/../../outside.png", "assets/../outside.png",
+                          "/etc/passwd", "/x/assets/", "/x/assets//etc/passwd"):
+            with self.subTest(reference):
+                helpers.sql(f"UPDATE attachment SET reference = '{reference}' WHERE uid = '{photo['id']}'", self.db)
+                found = recipe.check_files(self.db, self.data, [photo])
+                self.assertEqual(found["status"], "fail")
+                self.assertIn("1 missing", found["detail"])
+        self.assertEqual(recipe.photo_list({photo["id"]: "/x/assets/../assets/outside.png"}, self.data),
+                         [{"id": photo["id"], "bytes": None, "sha256": None}])
 
 
 if __name__ == "__main__":

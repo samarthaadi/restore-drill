@@ -169,17 +169,18 @@
 </script>
 {{owner}}<script>
   const TOKEN = document.querySelector('meta[name="token"]').content;
-  const STATES = {running: "Restoring…", done: "Restored. Reload the notes app.", error: "The restore stopped.",
+  const STATES = {asking: "Reading the last good backup from Box and waking the notes app…", running: "Restoring…",
+                  done: "Restored. Reload the notes app.", error: "The restore stopped.",
                   unknown: ""};          // its words come as the error
   const SILENT = "The restore service on the notes app does not answer. Still asking.";
 
-  async function ask(path, body) {       // [status, the error's words or ""]
+  async function ask(path, body) {       // the error's words, or ""
     try {
       const answer = await fetch(path, {method: "POST", body: JSON.stringify(body),
                                         headers: {"Content-Type": "application/json", "X-Token": TOKEN}});
       const said = await answer.json().catch(() => ({}));
-      return [answer.status, answer.ok ? "" : said.error || "That did not work."];
-    } catch (e) { return [0, "The page could not be reached."]; }
+      return answer.ok ? "" : said.error || "That did not work.";
+    } catch (e) { return "The page could not be reached."; }
   }
 
   async function progress() {
@@ -202,17 +203,16 @@
       li.textContent = `${s.name} ${typeof s.seconds === "number" ? s.seconds.toFixed(1) + " s" : ""}`;
       steps.append(li);
     }
-    if (p.state === "running") setTimeout(progress, 2000);
+    if (p.state === "asking" || p.state === "running") setTimeout(progress, 2000);
   }
 
   $("restore-button").onclick = async () => {
-    const [status, error] = await ask("/api/restore", {type_name: $("type-name").value});
+    const error = await ask("/api/restore", {type_name: $("type-name").value});
     $("restore-said").textContent = error;
     if (!error) progress();
-    if (status === 504) setTimeout(progress, 4000);               // it may have started: its words first
   };
   $("drill-button").onclick = async () => {
-    $("drill-said").textContent = (await ask("/api/drill", {}))[1] ||
+    $("drill-said").textContent = await ask("/api/drill", {}) ||
       "A drill has started. The result shows above in a minute.";
   };
   progress();
