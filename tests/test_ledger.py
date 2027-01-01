@@ -223,6 +223,19 @@ class Report(unittest.TestCase):
             self.assertIn(words, text)
         self.assertNotIn("Planted", text)
 
+    def test_the_time_of_an_older_backup_is_not_tonights(self):
+        text = ledger.markdown(test_web.record(verdict="broken", reason="restore_failed"))
+        self.assertIn("- Getting the older backup back: 1.6 s", text)
+        self.assertNotIn("Getting the data back", text)
+
+    def test_findings(self):
+        run = test_web.record(verdict="looks_wrong", reason="looks_wrong",
+                              findings=["There are no notes.", "heliotrope-ledger"])
+        text = ledger.markdown(run)
+        self.assertIn("\n- There are no notes.\n", text)
+        self.assertNotIn("heliotrope", text)
+        self.assertNotIn("Findings", ledger.markdown(test_web.record()))
+
     def test_nothing_private(self):
         text = ledger.markdown(test_web.leaky())
         for secret in test_web.SECRETS + ("no_wipe", "v7", "label for"):

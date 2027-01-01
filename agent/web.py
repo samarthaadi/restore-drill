@@ -54,8 +54,7 @@ def public_view(run, now):
 
 
 def _view(run, now):
-    attempts = run.get("attempts") if isinstance(run.get("attempts"), list) else []
-    attempt = _dict(attempts[-1] if attempts else None)
+    attempt = verdict.tonight(run)           # an older backup's passes are never shown as tonight's
     proven_at = _time(_dict(run.get("last_proven")).get("taken_at"))
     checks = [c for c in attempt.get("checks") or [] if isinstance(c, dict) and c.get("id") in LABELS]
     timings, wipe = _dict(attempt.get("timings")), _dict(attempt.get("wipe"))
@@ -64,6 +63,12 @@ def _view(run, now):
     facts = _dict(attempt.get("facts"))
     expected, restored = _dict(facts.get("expected")), _dict(facts.get("restored"))
     count = lambda value: value if type(value) is int and value >= 0 else None
+    looked = _dict(attempt.get("usual_check")).get("list_exit")
+    usual = [] if type(looked) is not int else [{"label": "The backup job said", "says": "finished"},
+                                                 {"label": "File in Box", "says": "yes"},
+                                                 {"label": "Quick look (pg_restore --list)",
+                                                  "says": "fine" if looked == 0 else "failed"}]
+    findings = run.get("findings") if isinstance(run.get("findings"), list) else []
     return {"headline": verdict.headline(run),
             "verdict": run.get("verdict") if run.get("verdict") in verdict.FIRST_WORDS else None,
             "reason": run.get("reason") if run.get("reason") in verdict.WORDS else None,
@@ -76,6 +81,7 @@ def _view(run, now):
             "No backup has been proven yet." if run.get("last_proven") is None else verdict.WORDS["last_proven_unreadable"],
             "checks": [{"label": LABELS[c["id"]], "status": c.get("status") if c.get("status") in STATUSES else "error"}
                        for c in checks],
+            "usual_checks": usual, "findings": [f for f in findings if verdict.finding(f)],
             "stages": [s for s in stages if s["seconds"] is not None],
             "notes_expected": count(expected.get("notes")), "notes_restored": count(restored.get("notes")),
             "photos_expected": count(expected.get("photos")), "photos_opened": None,

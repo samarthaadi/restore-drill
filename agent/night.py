@@ -19,45 +19,42 @@ DISPLAY = [{"id": "arrived", "label": "The backup arrived", "status": "pass", "d
             "actual": None},
            {"id": "same_file", "label": "It is the same file that was made", "status": "pass", "detail": "",
             "expected": None, "actual": None}]
-LOOKS_LIKE = {"id": "looks_like_last_proven", "label": "It looks like the last good backup", "status": "not_checked",
-              "detail": "comes in slice 3", "expected": None, "actual": None}
+LOOKS_LIKE = {"id": "looks_like_last_proven", "label": "It looks like the last good backup", "expected": None,
+              "actual": None}
 RETRY = ("wipe_not_proven", "check_missing")                   # one more try, then Not tested
-
-
-def last_proven():
-    """Until slice 3: (found, none or unreadable; the newest backup that passed in our own run records)."""
-    run = ledger.latest(HEADLINE_KINDS, lambda r: r.get("verdict") == "recoverable")
-    if run is None:
-        return "none", None
-    found = run.get("last_proven")
-    try:
-        backup_id, taken_at = found["backup_id"], found["taken_at"]
-        settings.unstamp(backup_id)
-        if not TIME.match(taken_at):
-            raise ValueError(taken_at)
-        settings.unstamp(taken_at.replace(":", ""))
-    except (KeyError, TypeError, ValueError):
-        print(f"last good backup: the record of run {run.get('run_id')} can't be read")
-        return "unreadable", None
-    return "found", {"backup_id": backup_id, "taken_at": taken_at}
+OLDER = 5                                                      # older backups tried, then the last proven one
+ON_THE_BENCH = ("restore_failed", "counts_differ", "app_did_not_open", "photo_files_missing")
 
 
 def drill(run, pretend=None):
-    """Fills RUN as the drill goes. The verdict is set at every stop, so a missing result is never a pass."""
+    """Fills RUN as the drill goes. The verdict is set only once it is final, so a drill that stops halfway stays
+    Not tested, and a missing result is never a pass. Gives (the manifest of a backup that passed tonight and is
+    to become the last proven one, or None; the lines about the older backups)."""
     night = {"interrupted": False, "box": None, "last_proven": None, "arrival": None, "download": None,
              "bench": None, "checks": [], "photo_list": False, "last_proven_fails_too": False,
              "replay_unfinished": False}
 
     def stop():
         run["verdict"], run["reason"] = verdict.decide(night)
+        return None, []
 
-    night["last_proven"], proven = last_proven()
-    run["last_proven"] = {**proven, "tried_tonight": False} if proven else \
-        {"unreadable": True} if night["last_proven"] == "unreadable" else None    # never "none proven" for it
     run["stage"] = "box"
     folders = _backups(night, pretend)
-    if folders is None or night["last_proven"] == "unreadable":
+    if folders is None:
         return stop()
+    try:
+        proven = ledger.last_good()
+    except ledger.LastGoodUnreadable as e:
+        night["last_proven"] = "unreadable"
+        print(f"last good {e}")
+        return stop()
+    except box.BoxError as e:
+        night["box"] = "signin" if isinstance(e, box.BoxSignin) else "unavailable"
+        print(f"box       the last good record could not be read: {e}")
+        return stop()
+    night["last_proven"] = "found" if proven else "none"
+    run["last_proven"] = {"backup_id": proven["backup_id"], "taken_at": proven["taken_at"], "tried_tonight": False} \
+        if proven else None
     finished = [f for f in folders if f.finished]
     print(f"box       {len(finished)} finished backup{'s' if len(finished) != 1 else ''}"
           + (f", newest {finished[0].backup_id}" if finished else ""))
@@ -75,30 +72,91 @@ def drill(run, pretend=None):
         night["arrival"], backup = verdict.arrived(folders, settings.now() + later)
         if not backup:
             print(f"arrived   {night['arrival']}, also {settings.LATE_BACKUP_S:g} s later")
-            return stop()
-    run["backup_id"] = backup.backup_id
-    run["later_unfinished"] = [f.backup_id for f in folders if not f.finished and f.backup_id > backup.backup_id]
-    run["stage"] = "download"
+    passed = None
+    if backup:
+        run["backup_id"] = backup.backup_id
+        run["later_unfinished"] = [f.backup_id for f in folders if not f.finished and f.backup_id > backup.backup_id]
+        run["stage"] = "download"
+        decided, manifest, run["findings"] = _try(run, backup, night, proven, pretend)
+        passed = manifest if decided[0] == "recoverable" else None
+        if proven and proven["backup_id"] == backup.backup_id and decided[1] in ON_THE_BENCH:
+            night["last_proven_fails_too"] = True          # the same file passed before: the bench is the suspect
+            decided = verdict.decide(night)
+    else:
+        decided = verdict.decide(night)
+    walked = []
+    if decided[0] in ("broken", "no_backup"):
+        passed, walked = walk_back(run, folders, night, proven, pretend)
+        decided = verdict.decide(night) if night["last_proven_fails_too"] else decided
+    run["verdict"], run["reason"] = decided
+    if backup and not pretend and "PLANTED.txt" in backup.files:      # only after the verdict, and only its name
+        run["planted"] = "PLANTED.txt"
+    if passed is None:
+        return None, walked
+    run["recover_seconds"] = _recover_seconds(run["attempts"][-1])
+    if proven and proven["backup_id"] == passed["backup_id"]:
+        run["last_proven"]["tried_tonight"] = True
+        return None, walked
+    return passed, walked           # the walk gets past the last proven one only if it is gone or damaged
+
+
+def _recover_seconds(attempt):
+    """Download, restore and checks, from measured stages. The wipe isn't in it: a real recovery needs none."""
+    timings = attempt["timings"]
+    return round(sum(timings.get(k, 0) for k in ("download_s", "restore_db_s", "unpack_files_s", "checks_s")), 1)
+
+
+def walk_back(run, folders, tonight, proven, pretend=None):
+    """Tries older finished backups, newest first, up to five, then the last proven one if it wasn't among them,
+    each the way tonight's was. Stops at the first that passes, or when the drill can't go on. Sets
+    run["walk_back"], and TONIGHT's last_proven_fails_too if the last proven one fails on the bench. Gives (the
+    manifest that passed, or None; the lines to print)."""
+    run["stage"] = "walk_back"
+    older = [f for f in folders if f.finished and f.backup_id != run.get("backup_id")]
+    chosen = older[:OLDER] + [f for f in older[OLDER:] if proven and f.backup_id == proven["backup_id"]]
+    walk = run["walk_back"] = {"result": "none", "backup_id": None, "taken_at": None, "tried": 0}
+    lines = []
+    for backup in chosen:
+        newer = proven and proven["backup_id"] > backup.backup_id     # never compared with a newer one
+        night = {**tonight, "box": "ok", "arrival": "finished", "download": None, "bench": None, "checks": [],
+                 "last_proven_fails_too": False, **({"last_proven": "none"} if newer else {})}
+        walk["tried"] += 1
+        (said, reason), manifest, _ = _try(run, backup, night, None if newer else proven, pretend)
+        if said == "recoverable":
+            lines.append(f"walk back {backup.backup_id}    recoverable    {_recover_seconds(run['attempts'][-1]):g} s")
+            walk.update(result="found", backup_id=backup.backup_id, taken_at=manifest["taken_at"])
+            return manifest, lines
+        lines.append(f"walk back {backup.backup_id}    {said}    {reason}")
+        if proven and backup.backup_id == proven["backup_id"] and reason in ON_THE_BENCH:
+            walk["result"] = "cut_short"            # the last proven one fails too: the bench is the likelier fault
+            tonight["last_proven_fails_too"] = True
+            return None, lines
+        if said == "not_tested":
+            walk["result"] = "cut_short"
+            return None, lines
+    return None, lines
+
+
+def _try(run, backup, night, proven, pretend):
+    """Downloads BACKUP into a fresh work folder, then up to two tries on a freshly wiped bench. Fills NIGHT, and
+    gives (verdict.decide(NIGHT), the manifest, the findings)."""
     work = tempfile.mkdtemp(dir=_work_folder())
     try:
         began = time.monotonic()
         night["download"], manifest = download(backup, work, night)
         download_s = round(time.monotonic() - began, 1)
         if night["download"] != "ok":
-            return stop()
+            return verdict.decide(night), manifest, []
         print("download  3 files, SHA-1 and SHA-256 match")
-        run["stage"] = "bench"
+        if run["stage"] == "download":
+            run["stage"] = "bench"
         for _ in range(2):
-            night["bench"], night["checks"] = try_backup(run, backup, manifest, work, pretend)
-            stop()
-            if run["reason"] not in RETRY:
+            night["bench"], night["checks"], findings = try_backup(run, backup, manifest, work, pretend, proven)
+            decided = verdict.decide(night)
+            if decided[1] not in RETRY:
                 break
-        attempt = run["attempts"][-1]
-        attempt["timings"]["download_s"] = download_s
-        if run["verdict"] == "recoverable":
-            run["last_proven"] = {"backup_id": backup.backup_id, "taken_at": manifest["taken_at"], "tried_tonight": True}
-            run["recover_seconds"] = round(sum(attempt["timings"].get(k, 0) for k in
-                                               ("download_s", "restore_db_s", "unpack_files_s", "checks_s")), 1)
+        run["attempts"][-1]["timings"]["download_s"] = download_s
+        return decided, manifest, findings
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -200,34 +258,60 @@ def _counts(tables):
             and all(isinstance(t, dict) and type(t.get("rows")) is int and t["rows"] >= 0 for t in tables.values()))
 
 
-def try_backup(run, backup, manifest, work, pretend=None):
-    """One try on a freshly wiped bench: (bench outcome, checks)."""
+def try_backup(run, backup, manifest, work, pretend=None, proven=None):
+    """One try on a freshly wiped bench: (bench outcome, checks, findings). PROVEN is the last proven record, or
+    None if there is none yet."""
     attempt = {"backup_id": backup.backup_id, "recipe_origin": "default", "wipe": None, "isolation": None,
-               "checks": [], "timings": {}}
+               "checks": [], "timings": {}, "usual_check": None}
     run["attempts"].append(attempt)
     checkpoint = settings.load_config().get("clean_checkpoint")
     if not checkpoint:
         print("STOP: clean_checkpoint is not set in config.json. Run update_bench first.")
-        return "wipe_not_proven", []
+        return "wipe_not_proven", [], []
     problem = bench_client.wipe_and_isolate(attempt, checkpoint, pretend)
     if problem:
-        return {"wipe_not_proven": "wipe_not_proven", "bench_not_isolated": "not_isolated"}[problem], []
+        return {"wipe_not_proven": "wipe_not_proven", "bench_not_isolated": "not_isolated"}[problem], [], []
     try:
         bench_client.send_files(work, manifest)
         answer = bench_client.attempt()
     except bench_client.BenchError as e:
         print(f"restore   no result: {e}")
-        return "ok", []                            # the wipe was proven; the checks are missing
+        return "ok", [], []                        # the wipe was proven; the checks are missing
     checks = answer.get("checks") if isinstance(answer.get("checks"), list) else []
-    attempt["checks"] = DISPLAY + checks + [LOOKS_LIKE]
-    attempt["timings"] = {k: v for k, v in (answer.get("timings") or {}).items() if type(v) in (int, float)}
     profile = answer.get("profile") if isinstance(answer.get("profile"), dict) else {}
-    attempt["facts"] = {"expected": manifest["facts"], "restored": profile.get("facts")}
     statuses = {c.get("id"): c for c in checks if isinstance(c, dict)}
     restores, counts = statuses.get("restores", {}), statuses.get("counts", {})
+    looks, findings = _looks_like(proven, profile, restores, counts)
+    attempt["checks"] = DISPLAY + checks + [looks]
+    attempt["timings"] = {k: v for k, v in (answer.get("timings") or {}).items() if type(v) in (int, float)}
+    attempt["facts"] = {"expected": manifest["facts"], "restored": profile.get("facts")}
+    # Only shown, never a check: an odd value counts as missing and costs nothing.
+    usual, arrived = answer.get("usual_check"), answer.get("arrived")
+    looked = usual.get("list_exit") if isinstance(usual, dict) else None
+    attempt["usual_check"] = {"list_exit": looked if type(looked) is int else None}
+    memo = arrived.get("memo") if isinstance(arrived, dict) else None
+    if restores.get("status") != "pass" and type(memo) is int and memo >= 0:     # memo rows against memo rows
+        attempt["facts"] = {"expected": {**manifest["facts"], "notes": manifest["tables"].get("memo", {}).get("rows")},
+                            "restored": {"notes": memo}}
     print(f"restore   {'ok' if restores.get('status') == 'pass' else restores.get('status')}"
           f"    counts  {counts.get('detail') or counts.get('status')}    photos  not checked")
-    return "ok", attempt["checks"]
+    return "ok", attempt["checks"], findings
+
+
+def _looks_like(proven, profile, restores, counts):
+    """The looks_like_last_proven check, and its findings. Judged only once the restore and the counts passed."""
+    if (restores.get("status"), counts.get("status")) != ("pass", "pass"):
+        return {**LOOKS_LIKE, "status": "not_checked", "detail": "not run, because an earlier check did not pass"}, []
+    facts, tables = profile.get("facts"), profile.get("tables")
+    if not (isinstance(facts, dict) and all(type(facts.get(k)) is int for k in ("notes", "active_admins"))
+            and isinstance(tables, dict) and all(isinstance(t, dict) for t in tables.values())):
+        return {**LOOKS_LIKE, "status": "error", "detail": "the restored copy's facts could not be read"}, []
+    findings = verdict.emptied(proven, {"tables": tables, "facts": facts})
+    if findings:
+        return {**LOOKS_LIKE, "status": "fail", "detail": " ".join(findings)}, findings
+    if proven:
+        return {**LOOKS_LIKE, "status": "pass", "detail": ""}, []
+    return {**LOOKS_LIKE, "status": "not_checked", "detail": "there is no last good backup yet"}, []
 
 
 def already_done(kind):
@@ -268,26 +352,45 @@ def _night(args):
         return 0
     run = ledger.open_run(args.kind)
     run.update(verdict="not_tested", reason="interrupted",       # unless we get further
-               planted=args.pretend, report_saved=None if args.pretend else False)
+               planted=args.pretend, report_saved=None if args.pretend else False,
+               last_proven={"unreadable": True}, findings=[])      # until the record is read: never "none"
     ledger.save(run)
+    record, walked = None, []
     try:
         if args.pause:
             print(f"pause     {args.pause} s (rehearsal)")
             time.sleep(args.pause)
-        drill(run, args.pretend)
+        record, walked = drill(run, args.pretend) or (None, [])
     finally:                                   # always finished, so an old success can't stay the newest
         run["stage"] = "report"
         run["headline"] = verdict.headline(run)
         run["state"], run["finished_at"] = "done", ledger.iso(settings.now())
+        ledger.save(run)
+    if record and not args.pretend and ledger.save_last_good(run, record):    # Restore uses the record in Box
+        run["last_proven"] = {"backup_id": record["backup_id"], "taken_at": record["taken_at"], "tried_tonight": True}
         ledger.save(run)
     if not args.pretend:                       # a rehearsed bad night writes nothing to Box
         run["report_saved"] = ledger.save_report(run)
         ledger.save(run)
         if run["report_saved"]:
             ledger.save_missing_reports()
-    seconds = run.get("recover_seconds")
-    print(f"verdict   {run['verdict']}    {run['reason']}" + (f"    {seconds:g} s" if seconds is not None else ""))
+    print(_verdict_line(run))
+    for line in walked:
+        print(line)
+    print(f"headline  {run['headline']}")
     return 1 if run["verdict"] == "not_tested" else 0
+
+
+def _verdict_line(run):
+    """The verdict, and the last line of the detail of tonight's failing check (scrubbed of row data by the bench;
+    it is printed only here, never in the page or the report), or the time to get the data back."""
+    checks = verdict.tonight(run).get("checks") or []
+    detail = next((c.get("detail") for c in checks if isinstance(c, dict) and c.get("status") == "fail"), None)
+    line = f"verdict   {run['verdict']}    {run['reason']}"
+    if isinstance(detail, str) and detail.strip():
+        return line + f"    {detail.strip().splitlines()[-1]}"
+    seconds = run.get("recover_seconds")
+    return line + (f"    {seconds:g} s" if run["verdict"] == "recoverable" and seconds is not None else "")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
-"""Fills the notes app for the demo. Runs on demo-app: python3 -m ops.demo seed --notes 240 --photos 20."""
+"""Fills the notes app for the demo, and plants a broken backup. Runs on demo-app:
+python3 -m ops.demo seed --notes 240 --photos 20, and python3 -m ops.demo cut_off."""
 import argparse
 import base64
 import datetime
@@ -6,9 +7,11 @@ import os
 import secrets
 import struct
 import sys
+import tempfile
 import zlib
 
-from common import memos, pg, settings
+from app import backup
+from common import box, memos, pg, settings
 
 SECRET_WORD = "heliotrope-ledger"         # in some notes; must never appear outside the app, the bench and Box
 
@@ -72,6 +75,40 @@ def seed(notes, photos):
     return 0
 
 
+CUTS = (80, 85, 90, 75)                   # how much of the dump is kept, in percent, in the order tried
+
+
+def cut_off():
+    """A real backup whose dump is cut short after pg_dump and before it is hashed, so everything matches: the
+    quick look (pg_restore --list) passes, and only reading it to the end fails. PLANTED.txt says so. The live
+    app is only read."""
+    kept = []
+
+    def tamper(dump):
+        with open(dump, "rb") as f:
+            whole = f.read()
+        for percent in CUTS:
+            with open(dump, "wb") as f:
+                f.write(whole[:len(whole) * percent // 100])
+            if pg.list_exit(dump) == 0 and pg.read_exit(dump) != 0:
+                kept.append(percent)
+                return
+        raise ValueError(f"no cut of {', '.join(f'{p}%' for p in CUTS)} passes the quick look and fails a restore; "
+                         "the dump is too small. Seed more notes. Nothing was uploaded")
+
+    with settings.Awake(), tempfile.TemporaryDirectory() as work:
+        try:
+            manifest = backup.make(work, settings.MEMOS_DB, tamper=tamper)
+            backup.send(work, manifest, note=f"Broken on purpose for the demo by ops.demo cut_off: memos.dump was cut "
+                                             f"to its first {kept[0]}% after pg_dump and before it was hashed.\n")
+        except (pg.PgError, box.BoxError, OSError, ValueError) as e:
+            print(f"STOP: {e}")
+            return 1
+    print(f"cut       memos.dump to {kept[0]}%, {manifest['dump']['bytes']} bytes; the quick look exits 0")
+    print(f"uploaded  backups/{manifest['backup_id']} with PLANTED.txt (planted)")
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="ops.demo")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -79,7 +116,10 @@ def main(argv):
     filling.add_argument("--notes", type=int, default=240)
     filling.add_argument("--photos", type=int, default=20)
     filling.add_argument("--create-owner", action="store_true")
+    sub.add_parser("cut_off", help="upload a backup that is broken on purpose, labelled as planted")
     args = parser.parse_args(argv)
+    if args.command == "cut_off":
+        return cut_off()
     if args.create_owner and not create_owner(settings.MEMOS_URL):
         return 1
     try:

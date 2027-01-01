@@ -187,13 +187,16 @@ def markdown(run):
         facts.append(("Loss at drill time", f"at most {hours} hour{'s' if hours != 1 else ''}" if hours
                       else "less than an hour"))
     if view.get("recover_seconds") is not None:
-        facts.append(("Getting the data back", f"{view['recover_seconds']:g} s"))
+        whose = "the data" if view.get("verdict") == "recoverable" else "the older backup"
+        facts.append((f"Getting {whose} back", f"{view['recover_seconds']:g} s"))
     if view.get("notes_expected") is not None and view.get("notes_restored") is not None:
         facts.append(("Notes", f"{view['notes_restored']} of {view['notes_expected']} came back"))
     later = run.get("later_unfinished") if isinstance(run.get("later_unfinished"), list) else []
     if [b for b in later if _stamp(b)]:
         facts.append(("A later upload did not finish", ", ".join(b for b in later if _stamp(b))))
     lines += [f"- {name}: {value}" for name, value in facts if value]
+    if view.get("findings"):
+        lines += ["", "## Findings", ""] + [f"- {f}" for f in view["findings"]]
     if view.get("checks"):
         lines += ["", "## Checks", ""] + [f"- {c['label']}: {c['status']}" for c in view["checks"]]
     if view.get("stages"):
@@ -252,3 +255,58 @@ def save_missing_reports():
                 continue
             run["report_saved"] = True
             settings.write_json(os.path.join(_folder(), name), run)
+
+
+class LastGoodUnreadable(Exception):
+    """The newest last-good record in Box can't be read. It is never taken as "there is none"."""
+
+
+def last_good():
+    """The newest record in Box's last-good/, or None if there is none. Never an older one in its place: raises
+    LastGoodUnreadable if the newest can't be read, BoxUnavailable or BoxSignin if Box can't be used."""
+    from agent import night                    # here: night reads the ledger
+    try:
+        folder = box.find_folder(settings.BOX_ROOT, "last-good")
+        names = [e for e in box.items(folder) if e["type"] == "file" and RECORD_NAME.match(e["name"])] if folder else []
+        if not names:
+            return None
+        newest = max(names, key=lambda e: _order(e["name"]))
+        size, sha1 = newest.get("size"), newest.get("sha1")
+        if not (type(size) is int and size >= 0 and isinstance(sha1, str)):
+            raise box.BoxError(f"Box's entry for {newest['name']} could not be read")
+        record = json.loads(box.download(newest["id"], size, sha1))
+    except box.TransferFailed as e:
+        raise LastGoodUnreadable(str(e))
+    except (box.BoxUnavailable, box.BoxSignin):
+        raise
+    except box.BoxError as e:                  # an answer we can't read: Box's problem, as with the backups
+        raise box.BoxUnavailable(str(e))
+    except ValueError:                         # not JSON, or not text
+        raise LastGoodUnreadable(f"last-good/{newest['name']} is not JSON")
+    try:
+        readable = (record["format"] == 1 and _stamp(record["backup_id"]) is not None
+                    and _time(record["taken_at"]) is not None
+                    and all(night.SHA256.match(str(record[k])) for k in ("dump_sha256", "files_sha256"))
+                    and night._counts(record["tables"]) and isinstance(record["facts"], dict))
+    except (KeyError, TypeError):
+        readable = False
+    if not readable:
+        raise LastGoodUnreadable(f"last-good/{newest['name']} has the wrong shape")
+    return record
+
+
+def save_last_good(run, manifest):
+    """Adds last-good/<run_id>.json for the backup of MANIFEST, which passed tonight. Never replaces. True if it is
+    in Box; a Box problem is only printed, because the verdict doesn't depend on it."""
+    record = {"format": 1, "backup_id": manifest["backup_id"], "taken_at": manifest["taken_at"],
+              "proven_at": iso(settings.now()), "run_id": run["run_id"], "dump_sha256": manifest["dump"]["sha256"],
+              "files_sha256": manifest["files"]["sha256"], "tables": manifest["tables"], "facts": manifest["facts"],
+              "photos": "not_checked"}
+    try:
+        folder = box.folder("last-good", box.folder(settings.BOX_ROOT, "0"))
+        box.upload(folder, run["run_id"] + ".json", json.dumps(record, indent=1).encode())
+    except (box.BoxError, KeyError, TypeError, IndexError, ValueError) as e:
+        print(f"last good not saved: {e}")
+        return False
+    print(f"last good last-good/{run['run_id']}.json, backup {manifest['backup_id']}")
+    return True

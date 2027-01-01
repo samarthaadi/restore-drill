@@ -135,10 +135,12 @@ class Missing(unittest.TestCase):
             self.assertEqual(verdict.decide(night()), ("recoverable", "ok"))     # an older backup without a list
             self.assertEqual(verdict.decide(night(photo_list=True)), ("not_tested", "check_missing"))
 
-    def test_looks_like_once_built(self):
-        with mock.patch.object(verdict, "BUILT", verdict.BUILT | {"looks_like_last_proven"}):
-            self.assertEqual(verdict.decide(night()), ("recoverable", "ok"))     # no last proven one yet
-            self.assertEqual(verdict.decide(night(last_proven="found")), ("not_tested", "check_missing"))
+    def test_looks_like_needs_a_last_proven_one(self):
+        self.assertEqual(verdict.decide(night()), ("recoverable", "ok"))         # none yet: nothing to compare with
+        self.assertEqual(verdict.decide(night(last_proven="found")), ("not_tested", "check_missing"))
+        self.assertEqual(verdict.decide(night({"looks_like_last_proven": "pass"}, last_proven="found")),
+                         ("recoverable", "ok"))
+        self.assertEqual(verdict.decide(night({"looks_like_last_proven": "fail"})), ("looks_wrong", "looks_wrong"))
 
     def test_odd_statuses(self):
         for status in ("PASS", "ok", "passed", "", 1, True, None, ["pass"]):
@@ -272,6 +274,29 @@ class Words(unittest.TestCase):
                          "Not tested. The test machine was not offline.")
         self.assertEqual(verdict.headline(self.run_record("no_backup", "none_arrived")), "No backup arrived.")
 
+    def test_what_walking_back_found(self):
+        found = {"result": "found", "backup_id": "2027-01-01T020003Z", "taken_at": "2027-01-01T02:00:03Z", "tried": 1}
+        says = lambda verdict_, reason, walk: verdict.headline({**self.run_record(verdict_, reason), "walk_back": walk})
+        self.assertEqual(says("broken", "restore_failed", found), "Broken. The newest backup does not restore. "
+                         "The newest one that works is from 1 Jan 02:00.")
+        self.assertEqual(says("no_backup", "none_arrived", {**found, "taken_at": "2026-12-31T14:05:59Z"}),
+                         "No backup arrived. The newest one that works is from 31 Dec 14:05.")
+        none = {"result": "none", "backup_id": None, "taken_at": None, "tried": 2}
+        self.assertEqual(says("broken", "counts_differ", none),
+                         "Broken. Rows are missing after the restore. No older backup we tried works.")
+        self.assertEqual(says("no_backup", "none_arrived", {**none, "tried": 0}),
+                         "No backup arrived. There is no older backup.")
+        self.assertEqual(says("broken", "restore_failed", {**none, "result": "cut_short"}),
+                         "Broken. The newest backup does not restore. We couldn't check older backups tonight.")
+        for verdict_, reason in (("recoverable", "ok"), ("looks_wrong", "looks_wrong"), ("not_tested", "bench_suspect")):
+            self.assertEqual(says(verdict_, reason, found), says(verdict_, reason, None))      # nothing to add there
+
+    def test_odd_walks_back_say_nothing(self):
+        for walk in (None, "x", [], {}, {"result": "<b>"}, {"result": "found"}, {"result": "found", "taken_at": "soon"},
+                     {"result": "found", "taken_at": "2027-13-01T02:00:03Z"}, {"result": ["found"]}):
+            self.assertEqual(verdict.headline({**self.run_record("broken", "restore_failed"), "walk_back": walk}),
+                             "Broken. The newest backup does not restore.", walk)
+
     def test_odd_records(self):
         for run in ({}, {"verdict": "recoverable", "reason": "something_new"}, {"verdict": "great", "reason": "ok"},
                     {"verdict": "broken", "reason": "ok"}):
@@ -323,7 +348,9 @@ def faulty(n, statuses):
         return True
     if n["arrival"] != "finished" or n["download"] != "ok" or n["bench"] != "ok":
         return True
-    allowed = {"app_opens", "photo_files", "photos_open", "looks_like_last_proven"}    # not built in slice 1b
+    allowed = {"app_opens", "photo_files", "photos_open"}              # not built yet
+    if n["last_proven"] == "none":                                     # nothing to compare with yet
+        allowed.add("looks_like_last_proven")
     return any(s != "pass" and not (s == "not_checked" and c in allowed) for c, s in statuses.items())
 
 

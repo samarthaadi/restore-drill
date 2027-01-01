@@ -17,6 +17,11 @@
   .small { color: var(--dim); font-size: .85rem; }
   .warn { color: var(--bad); font-weight: 600; }
   h2 { font-size: 1.1rem; margin: 1.5rem 0 .5rem; }
+  .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+  .compare h2 { margin-top: 0; }
+  @media (max-width: 32rem) { .compare { grid-template-columns: 1fr; gap: 0; } }
+  ul.findings { list-style: disc; padding-left: 1.2rem; }
+  ul.findings li { display: list-item; border: 0; padding: .1rem 0; }
   [hidden] { display: none; }
 </style>
 </head>
@@ -25,6 +30,18 @@
 <p class="warn" id="overdue"{{overdue_hidden}}>The drill is overdue: no scheduled drill has run for more than a day.</p>
 <h1 id="headline">{{headline}}</h1>
 <p class="sub" id="sub"></p>
+<div class="compare" id="compare" hidden>
+  <section>
+    <h2>What the usual checks say</h2>
+    <ul id="usual"></ul>
+  </section>
+  <section>
+    <h2>What the restore says</h2>
+    <p><strong id="restore-verdict"></strong> <span id="restore-notes"></span></p>
+  </section>
+</div>
+<p class="sub" id="newest" hidden></p>
+<ul class="findings" id="findings"></ul>
 <ul id="checks"></ul>
 <p class="small" id="stages"></p>
 <p class="small" id="when"></p>
@@ -38,6 +55,8 @@
   const WORDS = {pass: "yes", fail: "no", not_checked: "not checked", error: "no result"};
   const VERDICTS = {recoverable: "Recoverable. Photos not opened.", looks_wrong: "Restores, but looks wrong.",
                     broken: "Broken.", no_backup: "No backup arrived.", not_tested: "Not tested."};
+  const FIRST = {recoverable: "Recoverable.", looks_wrong: "Restores, but looks wrong.", broken: "Broken.",
+                 no_backup: "No backup arrived.", not_tested: "Not tested."};
   const CLASSES = {recoverable: "pass", looks_wrong: "fail", broken: "fail", no_backup: "fail", not_tested: "error"};
   const when = (t) => t.replace("T", " ").replace(/:\d\dZ$/, " UTC");
   const $ = (id) => document.getElementById(id);
@@ -49,11 +68,36 @@
     if (s.verdict === "recoverable" && typeof s.recover_seconds === "number") {
       sub.push(`Restored in ${Math.round(s.recover_seconds)} seconds.`);
     }
-    if (s.loss_text && s.verdict) sub.push(s.loss_text);
-    if (typeof s.notes_expected === "number" && typeof s.notes_restored === "number") {
-      sub.push(`${s.notes_restored} of ${s.notes_expected} notes came back.`);
-    }
+    const notes = typeof s.notes_expected === "number" && typeof s.notes_restored === "number";
+    const compare = (s.usual_checks || []).length > 0;       // the columns say the loss and the notes instead
+    if (!compare && s.loss_text && s.verdict) sub.push(s.loss_text);
+    if (!compare && notes) sub.push(`${s.notes_restored} of ${s.notes_expected} notes came back.`);
     $("sub").textContent = sub.join(" ");
+    $("compare").hidden = !compare;
+    $("newest").hidden = !compare;
+    const usual = $("usual");
+    usual.replaceChildren();
+    for (const c of s.usual_checks || []) {
+      const li = document.createElement("li");
+      const label = document.createElement("span");
+      const says = document.createElement("span");
+      label.textContent = c.label;
+      says.textContent = c.says;
+      li.append(label, says);
+      usual.append(li);
+    }
+    $("restore-verdict").textContent = FIRST[s.verdict] || "";
+    $("restore-verdict").className = CLASSES[s.verdict] || "";
+    $("restore-notes").textContent = notes ? `${s.notes_expected} notes expected, ${s.notes_restored} came back.` : "";
+    $("newest").textContent = [s.last_proven_at ? `The last good backup is from ${when(s.last_proven_at)}.` : "",
+                               s.loss_text || ""].filter(Boolean).join(" ");
+    const findings = $("findings");
+    findings.replaceChildren();
+    for (const f of s.findings || []) {
+      const li = document.createElement("li");
+      li.textContent = f;
+      findings.append(li);
+    }
     const list = $("checks");
     list.replaceChildren();
     for (const c of s.checks || []) {

@@ -239,6 +239,25 @@ def create_db(name):
          name=name)
 
 
+def list_exit(path):
+    """The exit code of pg_restore --list: the quick look most people rely on. It reads the table of contents only."""
+    return _exit([tool("pg_restore"), "--list", path])
+
+
+def read_exit(path):
+    """The exit code of pg_restore reading the whole dump to nowhere: no database is needed or made."""
+    return _exit([tool("pg_restore"), "--exit-on-error", "-f", os.devnull, path])
+
+
+def _exit(command):
+    try:
+        return subprocess.run(command, env=os.environ, capture_output=True, timeout=settings.PG_TIMEOUT_S).returncode
+    except subprocess.TimeoutExpired:
+        raise PgTimeout(f"{os.path.basename(command[0])} took longer than {settings.PG_TIMEOUT_S:g} s")
+    except OSError as e:
+        raise PgError(f"{os.path.basename(command[0])} could not be run: {e}")
+
+
 def restore(db, path):
     """Restores the dump into DB, never as the superuser (a dump can hold code), and never with --create (it
     takes the name in the dump, which would be the live one)."""

@@ -26,6 +26,8 @@ def run(manifest):
     """Restores the backup in BENCH_FILES into a new database and a new photo folder, then checks it."""
     data_dir = os.path.join(settings.BENCH_HOME, "restored-" + secrets.token_hex(4))
     db, timings = db_name(data_dir), {}
+    dump = os.path.join(settings.BENCH_FILES, "memos.dump")
+    usual = {"list_exit": _quick_look(dump)}         # only shown, never a check; outside the restore's time
     began = time.monotonic()
     try:
         pg.create_db(db)
@@ -34,7 +36,7 @@ def run(manifest):
         restores = check("restores", "error", f"the bench failed ({why}): {e}")
     else:
         try:
-            pg.restore(db, os.path.join(settings.BENCH_FILES, "memos.dump"))
+            pg.restore(db, dump)
             failed = None
         except pg.PgError as e:
             failed = e
@@ -44,7 +46,8 @@ def run(manifest):
         # Nothing is counted from a failed restore. The first check that isn't a pass decides the verdict.
         later = [check(id, "not_checked", "not run, because the database did not restore") for id in LABELS]
         return {"state": "done", "step": "restore_db", "data_dir": data_dir, "checks": [restores] + later[1:],
-                "profile": None, "timings": timings, "log": restores["detail"]}
+                "profile": None, "usual_check": usual, "arrived": _arrived(db), "timings": timings,
+                "log": restores["detail"]}
     began = time.monotonic()
     unpacked = _unpack(data_dir)
     timings["unpack_files_s"] = round(time.monotonic() - began, 1)
@@ -65,7 +68,23 @@ def run(manifest):
                for id, n in LATER.items()]
     timings["checks_s"] = round(time.monotonic() - began, 1)
     return {"state": "done", "step": "checks", "data_dir": data_dir, "checks": checks, "profile": profile,
-            "timings": timings, "log": ""}
+            "usual_check": usual, "timings": timings, "log": ""}
+
+
+def _quick_look(dump):
+    """pg_restore --list's exit code, or None if it couldn't run."""
+    try:
+        return pg.list_exit(dump)
+    except pg.PgError:
+        return None
+
+
+def _arrived(db):
+    """{"memo": the rows that reached memo} after a failed restore, or None if they can't be counted. Only shown."""
+    try:
+        return {"memo": int(pg.psql(pg.env(db, "memos"), "SELECT count(*) FROM memo;"))}
+    except (pg.PgError, ValueError):
+        return None
 
 
 def _unpack(data_dir):

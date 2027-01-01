@@ -15,12 +15,14 @@ A value that is missing or unknown means the drill didn't get that far: Not test
 """
 import datetime
 import math
+import re
 import zoneinfo
 
 from common import settings
 
 CHECK_ORDER = ("restores", "counts", "app_opens", "photo_files", "photos_open", "looks_like_last_proven")
-BUILT = {"restores", "counts"}            # checks whose slice is built. not_checked is allowed for the others
+# Checks whose slice is built. not_checked is allowed for the others
+BUILT = {"restores", "counts", "looks_like_last_proven"}
 PHOTO_CHECKS = {"photo_files", "photos_open"}
 STAGES = {"box": ("ok", "unavailable", "signin"), "last_proven": ("found", "none", "unreadable"),
           "arrival": ("finished", "unfinished", "none"),
@@ -191,15 +193,72 @@ def headline(run):
     words = " ".join(w for w in (FIRST_WORDS[pair[0]], WORDS[pair[1]]) if w)
     if pair == ("recoverable", "ok") and _photos_open(run) != "pass":
         words += " Photos not opened."           # true until slice 9 opens them
+    if pair[0] in ("broken", "no_backup"):
+        words += _walked(run.get("walk_back"))
     return words
 
 
+def _walked(walk):
+    """The sentence about the older backups, or "" if the walk back can't be read."""
+    if not isinstance(walk, dict):
+        return ""
+    if walk.get("result") == "found":
+        at = _when(walk.get("taken_at"))
+        return f" The newest one that works is from {at.day} {at:%b} {at:%H:%M}." if at else ""
+    if walk.get("result") == "cut_short":
+        return " We couldn't check older backups tonight."
+    tried = walk.get("tried")
+    if walk.get("result") == "none" and type(tried) is int and tried >= 0:
+        return " No older backup we tried works." if tried else " There is no older backup."
+    return ""
+
+
+def _when(text):
+    """The UTC time in TEXT (2027-01-01T02:00:03Z), or None if it isn't one."""
+    try:
+        return settings.unstamp(text.replace(":", "")) if isinstance(text, str) and TIME.match(text) else None
+    except ValueError:
+        return None
+
+
+TIME = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+def tonight(run):
+    """The last attempt on the run's own backup, or {}: the older backups' tries are never tonight's."""
+    attempts = run.get("attempts") if isinstance(run.get("attempts"), list) else []
+    return next((a for a in reversed(attempts) if isinstance(a, dict) and a.get("backup_id") == run.get("backup_id")),
+                {})
+
+
 def _photos_open(run):
-    attempts = run.get("attempts")
-    checks = attempts[-1].get("checks") if isinstance(attempts, list) and attempts and isinstance(attempts[-1], dict) else None
+    checks = tonight(run).get("checks")
     found = [c.get("status") for c in checks if isinstance(c, dict) and c.get("id") == "photos_open"] \
         if isinstance(checks, list) else []
     return found[0] if found else None
+
+
+# What an emptied app lost: the table, and its name in the findings.
+EMPTIED = {"memo": "Notes and comments", "attachment": "Attachments", "user": "Accounts"}
+NO_NOTES, NO_ADMIN = "There are no notes.", "There is no active admin."
+FINDING = re.compile(rf"(?:{re.escape(NO_NOTES)}|{re.escape(NO_ADMIN)}|"
+                     rf"(?:{'|'.join(EMPTIED.values())}): [1-9]\d* in the last good backup, none now\.)")
+
+
+def emptied(old, new):
+    """What says the app was emptied: NEW (tables and facts) has no notes or no active admin, or memo, attachment
+    or user had rows in OLD, the last proven backup (None if there is none yet), and has none now."""
+    found = [words for fact, words in (("notes", NO_NOTES), ("active_admins", NO_ADMIN)) if new["facts"][fact] == 0]
+    for table, name in EMPTIED.items() if old else ():
+        before = old["tables"].get(table, {}).get("rows")
+        if before and not new["tables"].get(table, {}).get("rows"):
+            found.append(f"{name}: {before} in the last good backup, none now.")
+    return found
+
+
+def finding(text):
+    """True only for a sentence that emptied() makes."""
+    return isinstance(text, str) and FINDING.fullmatch(text) is not None
 
 
 def loss_hours(taken_at, at):

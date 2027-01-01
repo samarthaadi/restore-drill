@@ -126,6 +126,54 @@ class View(unittest.TestCase):
                 self.assertIsNone(view["last_proven_at"])
                 self.assertEqual(view["loss_text"], "The record of the last good backup could not be read.")
 
+    def broken(self, **change):
+        """Tonight's backup does not restore, and an older one does."""
+        good = record()["attempts"][0]
+        bad = {**good, "checks": [check("restores", "fail", detail="could not read from input file: end of file")],
+               "facts": {"expected": {"notes": 240, "photos": 20}, "restored": {"notes": 0}},
+               "usual_check": {"list_exit": 0}}
+        older = {**good, "backup_id": "2026-12-31T020003Z", "usual_check": {"list_exit": 0}}
+        return record(verdict="broken", reason="restore_failed", attempts=[bad, older],
+                      walk_back={"result": "found", "backup_id": "2026-12-31T020003Z", "taken_at": "2026-12-31T02:00:03Z",
+                                 "tried": 1},
+                      last_proven={"backup_id": "2026-12-31T020003Z", "taken_at": "2026-12-31T02:00:03Z",
+                                   "tried_tonight": True}, **change)
+
+    def test_broken_and_an_older_one_works(self):
+        view = web.public_view(self.broken(), NOW)
+        self.assertLessEqual(set(view), FIELDS)
+        self.assertEqual(view["headline"], "Broken. The newest backup does not restore. The newest one that works is from "
+                                           "31 Dec 02:00.")
+        self.assertEqual(view["checks"], [{"label": "The database restores", "status": "fail"}])    # the newest one's
+        self.assertEqual((view["notes_expected"], view["notes_restored"]), (240, 0))
+        self.assertEqual(view["loss_text"], "If the app broke now, you'd lose at most 28 hours.")
+        self.assertNotIn("2026-12-31T020003Z", json.dumps(view))
+
+    def test_usual_checks(self):
+        says = lambda run: [(c["label"], c["says"]) for c in web.public_view(run, NOW)["usual_checks"]]
+        job, file = ("The backup job said", "finished"), ("File in Box", "yes")
+        run = self.broken()
+        self.assertEqual(says(run), [job, file, ("Quick look (pg_restore --list)", "fine")])
+        run["attempts"][0]["usual_check"] = {"list_exit": 1}
+        self.assertEqual(says(run), [job, file, ("Quick look (pg_restore --list)", "failed")])
+        for odd in (None, "x", {}, {"list_exit": None}, {"list_exit": "0"}, {"list_exit": False}):
+            run["attempts"][0]["usual_check"] = odd
+            self.assertEqual(says(run), [], odd)                     # nothing is claimed about a look nobody took
+        self.assertEqual(says(record()), [])                         # a run from before slice 3
+        self.assertEqual(says(record(verdict="no_backup", reason="none_arrived", backup_id=None)), [])
+
+    def test_findings(self):
+        real = ["There are no notes.", "There is no active admin.",
+                "Notes and comments: 240 in the last good backup, none now.",
+                "Attachments: 20 in the last good backup, none now.", "Accounts: 1 in the last good backup, none now."]
+        odd = ["<b>x</b>", "heliotrope-ledger", "Accounts: owner in the last good backup, none now.",
+               "There are no notes. heliotrope-ledger", "x There are no notes.", "There are no notes.\n", 5, None, ["x"]]
+        run = record(verdict="looks_wrong", reason="looks_wrong", findings=real + odd)
+        self.assertEqual(web.public_view(run, NOW)["findings"], real)
+        for none in (None, "There are no notes.", {}, 5):
+            self.assertEqual(web.public_view(record(findings=none), NOW)["findings"], [])
+        self.assertEqual(web.public_view(record(), NOW)["findings"], [])
+
     def test_odd_check_statuses(self):
         run = record()
         run["attempts"][0]["checks"][2]["status"] = "<b>passed</b>"

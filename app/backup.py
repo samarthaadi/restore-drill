@@ -31,13 +31,16 @@ def _file(path):
     return {"name": os.path.basename(path), "bytes": os.path.getsize(path), "sha256": pg.sha256(path)}
 
 
-def send(workdir, manifest):
+def send(workdir, manifest, note=None):
     """Uploads to a new folder backups/<backup_id>: the dump, the files, then manifest.json last, because only
-    a folder with a manifest is a finished backup. Nothing is sent if a file is too big."""
+    a folder with a manifest is a finished backup. NOTE, if given, goes just before it as PLANTED.txt (only
+    ops/demo.py gives one). Nothing is sent if a file is too big."""
     data = []
     for name in (DUMP, FILES):
         with open(os.path.join(workdir, name), "rb") as f:
             data.append((name, f.read()))
+    if note is not None:
+        data.append(("PLANTED.txt", note.encode()))
     data.append(("manifest.json", json.dumps(manifest, indent=1).encode()))
     for name, content in data:
         if len(content) > settings.MAX_FILE_BYTES:

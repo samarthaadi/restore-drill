@@ -55,6 +55,11 @@ class Night(unittest.TestCase):
         self.lines = out.getvalue().splitlines()
         return code
 
+    def taken_words(self):
+        """When this test's backup was taken, as the headline says it: 1 Jan 02:00."""
+        at = settings.unstamp(self.manifest["backup_id"])
+        return f"{at.day} {at:%b} {at:%H:%M}"
+
     def runs(self):
         folder = os.path.join(settings.BASE, "runs")
         runs = []
@@ -119,7 +124,7 @@ class Damaged(Night):
     def test_damaged_after_hashing(self):
         self.send(self.change_one_byte)                          # Box's SHA-1 is of the damaged file
         run = self.assert_stops_before_the_bench("broken", "checksum_differs")
-        self.assertEqual(run["headline"], "Broken. The backup changed after it was made.")
+        self.assertEqual(run["headline"], "Broken. The backup changed after it was made. There is no older backup.")
 
     def test_manifest_damaged(self):
         backup.send(self.work, self.manifest)
@@ -250,48 +255,6 @@ class Retry(Night):
         self.assertIsNone(view["notes_restored"])
         self.assertTrue(view["headline"].startswith("Broken."), view["headline"])
 
-    def test_last_proven_unreadable(self):
-        good = {"backup_id": "2026-12-31T020003Z", "taken_at": "2026-12-31T02:00:03Z"}
-        for odd in ("x", None, [], {}, {"backup_id": good["backup_id"]}, {"taken_at": good["taken_at"]},
-                    {**good, "backup_id": "yesterday"}, {**good, "taken_at": 5}, {**good, "taken_at": "2026-12-31"},
-                    {**good, "backup_id": None}):
-            with self.subTest(odd):
-                ledger.save({"format": 1, "run_id": "2026-12-31T050002Z", "kind": "nightly", "state": "done",
-                             "verdict": "recoverable", "reason": "ok", "last_proven": odd})
-                self.assertEqual(self.drill(), 1)
-                run = self.runs()[-1]
-                self.assertEqual((run["state"], run["verdict"], run["reason"]),
-                                 ("done", "not_tested", "last_proven_unreadable"), self.lines)
-                for name in os.listdir(os.path.join(settings.BASE, "runs")):
-                    if name != "2026-12-31T050002Z.json":
-                        os.remove(os.path.join(settings.BASE, "runs", name))
-
-    def test_last_proven_found(self):
-        good = {"backup_id": "2026-12-31T020003Z", "taken_at": "2026-12-31T02:00:03Z", "tried_tonight": True}
-        ledger.save({"format": 1, "run_id": "2026-12-31T050002Z", "kind": "nightly", "state": "done",
-                     "verdict": "recoverable", "reason": "ok", "last_proven": good})
-        self.drill()
-        self.assertEqual(self.runs()[-1]["verdict"], "recoverable", self.lines)
-
-    def test_last_proven_unreadable_on_the_page(self):
-        ledger.save({"format": 1, "run_id": "2026-12-31T050002Z", "kind": "nightly", "state": "done",
-                     "verdict": "recoverable", "reason": "ok", "last_proven": {"backup_id": "x"}})
-        for down in (False, True):                     # also when Box stops the night first
-            with self.subTest(box_down=down):
-                self.box.script = [{"match": "/box/", "status": 401}] if down else []
-                self.drill()
-                run = self.runs()[-1]
-                self.assertEqual(run["reason"], "box_signin" if down else "last_proven_unreadable")
-                self.assertEqual(web.public_view(run, self.now)["loss_text"],
-                                 "The record of the last good backup could not be read.")
-                os.remove(os.path.join(settings.BASE, "runs", run["run_id"] + ".json"))
-
-    def test_last_proven_unreadable_names_its_record(self):
-        ledger.save({"format": 1, "run_id": "2026-12-31T050002Z", "kind": "nightly", "state": "done",
-                     "verdict": "recoverable", "reason": "ok", "last_proven": {"backup_id": "x"}})
-        self.drill()
-        self.assertIn("2026-12-31T050002Z", "\n".join(self.lines))
-
     def test_odd_box_entry_is_not_the_backups_fault(self):
         original = night.box.backups
         for name in ("manifest.json", "memos.dump"):
@@ -377,9 +340,12 @@ class BoxAtItsWorst(Night):
         self.config(backup_at=(taken + dt.timedelta(hours=10)).strftime("%H:%M"))
         self.assertEqual(self.drill(), 0)
         [run] = self.runs()
-        self.assertEqual((run["verdict"], run["reason"], run["headline"]), ("no_backup", "none_arrived", "No backup arrived."))
+        self.assertEqual((run["verdict"], run["reason"]), ("no_backup", "none_arrived"))
+        self.assertEqual(run["headline"], f"No backup arrived. The newest one that works is from {self.taken_words()}.")
         self.assertEqual(self.clock.slept, [300])                  # it looked once more, 5 minutes later
-        self.assertEqual((run["attempts"], self.bench.restores), ([], 1))
+        self.assertIsNone(run.get("backup_id"))                    # yesterday's is not tonight's backup
+        self.assertEqual(([a["backup_id"] for a in run["attempts"]], self.bench.restores), ([self.manifest["backup_id"]], 2))
+        self.assertEqual(run["last_proven"]["backup_id"], self.manifest["backup_id"])
 
     def test_late_by_minutes(self):
         self.clock.on_sleep = lambda seconds: self.send() if seconds == 300 else None
@@ -406,7 +372,8 @@ class BoxAtItsWorst(Night):
         self.drill()
         [run] = self.runs()
         self.assertEqual((run["verdict"], run["reason"]), ("no_backup", "unfinished_upload"))
-        self.assertEqual(run["headline"], "No backup arrived. An upload started but did not finish.")
+        self.assertEqual(run["headline"], "No backup arrived. An upload started but did not finish. "
+                                          f"The newest one that works is from {self.taken_words()}.")
         self.assertEqual(self.clock.slept, [300])
 
     def config(self, **values):
@@ -438,9 +405,10 @@ class Rehearse(Night):
 
     def test_no_backup(self):
         run = self.rehearse("no_backup")
-        self.assertEqual((run["headline"], run["reason"]), ("No backup arrived.", "none_arrived"))
+        self.assertEqual((run["headline"], run["reason"]), (f"No backup arrived. The newest one that works is from "
+                                                            f"{self.taken_words()}.", "none_arrived"))
         self.assertEqual(run["started_at"], ledger.iso(self.now))  # only the backup's clock moves on
-        self.assertEqual(self.bench.restores, 1)
+        self.assertEqual(self.bench.restores, 2)                   # it walked back, as on a real night without one
 
     def test_bench_open(self):
         run = self.rehearse("bench_open")
@@ -585,6 +553,13 @@ class KilledAtEveryStage(Night):
         self.drill()
         first, _ = self.runs()
         self.assertEqual((first["verdict"], first["report_saved"]), ("recoverable", True))     # verdict kept
+
+    def test_while_the_last_good_record_is_saved(self):
+        self.kill(ledger, "save_last_good")
+        [run] = self.runs()
+        self.assertEqual((run["state"], run["verdict"], run["last_proven"]), ("done", "recoverable", None))
+        self.drill()                                                # the next run records it
+        self.assertEqual(ledger.last_good()["backup_id"], self.manifest["backup_id"])
 
 
 class Schedule(unittest.TestCase):
@@ -779,6 +754,12 @@ class BenchAnswers(unittest.TestCase):
 
     GOOD = {"state": "done", "checks": [{"id": "restores", "status": "pass"}], "timings": {"restore_db_s": 1},
             "profile": {"tables": {}, "facts": None}}
+
+    def test_what_is_only_shown_never_costs_the_result(self):
+        for extra in ({"usual_check": None}, {"usual_check": {"list_exit": "0"}}, {"arrived": None}, {"arrived": "x"},
+                      {"usual_check": [], "arrived": {"memo": "many"}}):
+            answer = {**self.GOOD, **extra}
+            self.assertEqual(self.answer({"attempt_id": "a1"}, answer)(), answer)
 
     def test_good(self):
         self.assertEqual(self.answer({"attempt_id": "a1"}, self.GOOD)(), self.GOOD)

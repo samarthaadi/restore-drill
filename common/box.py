@@ -167,6 +167,16 @@ def _find(parent_id, name, kind="folder"):
     return None
 
 
+def find_folder(*path):
+    """The ID of the folder at this path from the root, or None. Reading never makes a folder."""
+    folder = "0"
+    for name in path:
+        folder = _find(folder, name)
+        if not folder:
+            return None
+    return folder
+
+
 class Backup(typing.NamedTuple):
     backup_id: str       # the folder's name, a time stamp
     folder_id: str

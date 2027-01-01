@@ -195,6 +195,7 @@ class Run(Backup):
         self.assertEqual(answer["profile"]["facts"], self.manifest["facts"])
         self.assertEqual(set(answer["timings"]), {"restore_db_s", "unpack_files_s", "checks_s"})
         self.assertEqual(answer["checks"][1]["detail"], "13 of 13 tables match")
+        self.assertEqual(answer["usual_check"], {"list_exit": 0})
         self.assertTrue(os.path.basename(answer["data_dir"]).startswith("restored-"))
         self.assertEqual(sorted(os.listdir(os.path.join(answer["data_dir"], "assets"))),
                          sorted(os.listdir(os.path.join(self.data, "assets"))))
@@ -272,7 +273,24 @@ class Damaged(Backup):
     def test_cut_in_half(self):
         self.damage("memos.dump", lambda d: d[:len(d) // 2])
         answer = self.assert_restore_fails("could not read from input file: end of file")
-        self.assertIsNone(answer["profile"])               # nothing is counted from a failed restore
+        self.assertIsNone(answer["profile"])               # no check counts anything from a failed restore
+        self.assertEqual(answer["usual_check"], {"list_exit": 1})       # here the cut hit the table of contents
+
+    def test_cut_where_the_quick_look_does_not_notice(self):
+        helpers.sql("INSERT INTO memo (uid, creator_id, content, visibility) SELECT 'more-' || g, 1, 'Note ' || "
+                    "md5(g::text), 'PRIVATE' FROM generate_series(1, 230) g", self.db)
+        self.manifest = backup.make(self.files, self.db)
+        self.damage("memos.dump", lambda d: d[:len(d) * 9 // 10])
+        answer = self.assert_restore_fails("could not read from input file: end of file")
+        self.assertEqual(answer["usual_check"], {"list_exit": 0})
+        self.assertEqual(answer["arrived"], {"memo": 0})                # only to show: the restore decided already
+        self.assertIsNone(answer["profile"])
+
+    def test_the_quick_look_cannot_run(self):
+        with mock.patch.object(pg, "list_exit", side_effect=pg.PgError("pg_restore could not be run")):
+            answer = self.run_attempt()
+        self.assertEqual(answer["usual_check"], {"list_exit": None})
+        self.assertEqual(self.statuses(answer)["restores"], "pass")     # it is no check of ours
 
     def test_not_a_dump(self):
         self.damage("memos.dump", lambda d: b"PGDMP? no, " + helpers.SECRET_WORD.encode() * 10)
