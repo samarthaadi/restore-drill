@@ -1825,7 +1825,7 @@ PLAY = """<!DOCTYPE html><html><body>
   // What a visitor does, [milliseconds after the page loaded, "click" on the replay's summary, or "snap"]. A snap keeps
   // the replay and the steps as they are then, each bar in the replay (how full it is, and how it moves: headless
   // Chrome's own time hardly moves animations, so only the computed transition says it fills), the page's width and
-  // headline.
+  // headline, and how wide each bar's track is drawn in the steps and in the replay.
   const acts = %s, snaps = [];
   onload = () => {
     const page = document.querySelector("iframe").contentDocument;
@@ -1835,8 +1835,11 @@ PLAY = """<!DOCTYPE html><html><body>
         bar.firstElementChild.getBoundingClientRect().width / bar.getBoundingClientRect().width,
         getComputedStyle(bar.firstElementChild).transitionProperty,
         getComputedStyle(bar.firstElementChild).transitionDuration]);
+      const tracks = (list) => [...page.querySelectorAll(list + " [aria-hidden=true]")].map(
+        (bar) => bar.getBoundingClientRect().width);
       snaps.push([page.getElementById("replay").outerHTML, page.getElementById("stages").outerHTML, full,
-                  page.documentElement.scrollWidth, page.getElementById("headline").textContent]);
+                  page.documentElement.scrollWidth, page.getElementById("headline").textContent,
+                  {stages: tracks("#stages"), replay: tracks("#replay")}]);
       if (snaps.length === acts.filter((a) => a[1] === "snap").length)
         document.getElementById("snaps").textContent = JSON.stringify(snaps);
     }, ms);
@@ -1844,13 +1847,13 @@ PLAY = """<!DOCTYPE html><html><body>
 </script></body></html>"""
 RUN = [{"name": "download", "seconds": 0.4}, {"name": "wipe", "seconds": 1.2}, {"name": "restore", "seconds": 0.0},
        {"name": "photos", "seconds": 0.2}, {"name": "checks", "seconds": 0.2}]            # 2 s in all
-INTRO = "A replay of the drill of 1 Jan 2027, 05:00 UTC, with the time each step really took. Nothing is running now."
+INTRO = "A replay of the drill of 1 Jan 2027, 05:00 UTC, with the time each step really took. This replay runs nothing."
 HALF = f"Play the latest drill {INTRO} download 0.4 s wipe"                             # 1 s into it
 DONE = f"Play the latest drill {INTRO} download 0.4 s wipe 1.2 s restore 0.0 s photos 0.2 s checks 0.2 s Recoverable."
 
 
 def _played(test, acts, *states, width=1000, flags=()):
-    """({"replay", "steps", "full", "wide", "headline"} at each snap of ACTS, in Chrome; the paths asked for).
+    """({"replay", "steps", "full", "wide", "headline", "tracks"} at each snap of ACTS, in Chrome; the paths asked for).
     /api/state is STATES[0], then the next one at each next request; the last one stays."""
     base, paths = _folder(test), []
 
@@ -1870,7 +1873,7 @@ def _played(test, acts, *states, width=1000, flags=()):
     page = Dom(helpers.chrome(url, budget=acts[-1][0] + 1000, flags=flags))
     snaps = json.loads("".join(page.find("snaps")["kids"]))
     return [{"replay": Dom(replay).find("replay"), "steps": Dom(steps).find("stages"), "full": full, "wide": wide,
-             "headline": headline} for replay, steps, full, wide, headline in snaps], paths
+             "headline": headline, "tracks": tracks} for replay, steps, full, wide, headline, tracks in snaps], paths
 
 
 def _text(element):
@@ -1919,7 +1922,7 @@ class Replay(unittest.TestCase):
         state = {**_state(_folder(self, broken(planted="cut_off"))), "stages": RUN[:1], "finished_at": None}
         (done,), _ = _played(self, [[500, "click"], [1500, "snap"]], state)
         self.assertEqual(_text(done["replay"]), "Play the latest drill A replay of the drill, with the time each step "
-                         "really took. Nothing is running now. Planted by us for the demo. download 0.4 s Broken.")
+                         "really took. This replay runs nothing. Planted by us for the demo. download 0.4 s Broken.")
         self.assertEqual(_last(done["replay"])["attrs"].get("class"), "fail")
 
     def test_a_refresh_does_not_restart_or_change_it(self):
@@ -1933,10 +1936,41 @@ class Replay(unittest.TestCase):
         self.assertEqual((_text(done["replay"]), done["headline"]), (DONE, "Broken. Something else."))
         self.assertEqual(_text(closed["replay"]), "Play the latest drill")           # closing it stops it
         self.assertEqual(_text(again["replay"]), "Play the latest drill A replay of the drill of 2 Jan 2027, 05:00 UTC, "
-                         "with the time each step really took. Nothing is running now. download")   # from the start
+                         "with the time each step really took. This replay runs nothing. download")   # from the start
         self.assertEqual([p for p in paths if p not in ("/api/state", "/favicon.ico")], ["/play", "/"])   # Chrome's
         self.assertLessEqual(paths.count("/favicon.ico"), 1)                         # own, not the page's
         self.assertEqual(paths.count("/api/state"), 2)                               # at 0 and 5 s
+
+    def test_every_track_is_equally_long(self):
+        """Review: each row's bar has a track as long as every other's, whatever its time says and before it is there."""
+        odd = [{"name": "download", "seconds": 0.0}, {"name": "wipe", "seconds": 1000000},
+               {"name": "restore", "seconds": 12.5}, {"name": "photos", "seconds": 0.2}]
+        for width in (1000, 320):
+            with self.subTest(width=width):
+                (still,), _ = _played(self, [[500, "snap"]], self.state(stages=odd), width=width)
+                self.assertEqual(len(still["tracks"]["stages"]), 4)
+                self.assertGreater(min(still["tracks"]["stages"]), 40)
+                for track in still["tracks"]["stages"]:
+                    self.assertAlmostEqual(track, still["tracks"]["stages"][0], delta=0.5)
+                (half, done), _ = _played(self, [[500, "click"], [1500, "snap"], [3000, "snap"]], self.state(),
+                                          width=width)
+                self.assertEqual(_text(half["replay"]), HALF)                        # wipe runs, without its time yet
+                self.assertLessEqual(done["wide"], width)
+                tracks = still["tracks"]["stages"][:1] + half["tracks"]["replay"] + done["tracks"]["replay"]
+                self.assertEqual(len(tracks), 1 + 2 + 5)
+                for track in tracks:
+                    self.assertAlmostEqual(track, tracks[0], delta=0.5)
+
+    def test_a_refresh_without_steps_does_not_hide_it(self):
+        """Review: while open it stays and plays on; once closed it follows the latest state again."""
+        acts = [[4000, "click"], [5500, "snap"], [6500, "snap"], [7000, "click"], [7100, "snap"]]
+        (mid, done, closed), _ = _played(self, acts, self.state(), self.state(stages=[]))
+        self.assertEqual(_text(mid["steps"]), "")                                    # the refresh came meanwhile
+        for snap in (mid, done):
+            self.assertNotIn("hidden", snap["replay"]["attrs"])
+        self.assertEqual(_text(mid["replay"]), HALF)
+        self.assertEqual(_text(done["replay"]), DONE)
+        self.assertIn("hidden", closed["replay"]["attrs"])                           # closed: no steps, so hidden
 
     def test_phone_focus_reduced_motion(self):
         (done,), _ = _played(self, [[500, "click"], [3000, "snap"]], self.state(planted=True), width=320)

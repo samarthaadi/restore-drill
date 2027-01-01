@@ -51,7 +51,7 @@
   ul.findings { list-style: disc; padding-left: 1.2rem; }
   ul.findings li, ol li { display: list-item; border: 0; padding: .15rem 0; }
   ol { padding-left: 1.3rem; margin: 0 0 1rem; }
-  ul.steps li { display: grid; grid-template-columns: 5.5rem 1fr auto; align-items: center; }
+  ul.steps li { display: grid; grid-template-columns: 5.5rem 1fr 4.5rem; align-items: center; }  /* one track for all */
   .bar span { display: block; width: 0; height: .5rem; background: var(--dim); transition: width 0s linear; }
   @media (prefers-reduced-motion: reduce) { .bar span { transition: none; } }
   summary { color: var(--link); cursor: pointer; }
@@ -203,7 +203,7 @@
     const [intro, ul, end] = ["p", "ul", "p"].map((tag) => document.createElement(tag));
     const at = when(s.finished_at);
     intro.textContent = `A replay of the drill${at ? " of " + at : ""}, with the time each step really took. ` +
-      "Nothing is running now." + (s.planted ? " Planted by us for the demo." : "");
+      "This replay runs nothing." + (s.planted ? " Planted by us for the demo." : "");
     ul.className = "small steps";
     $("replay").append(intro, ul);
     const next = (i) => {
@@ -260,7 +260,7 @@
     const [stages, longest] = measured(s);
     latest = s;                          // what the replay plays when it is opened next
     $("stages-title").hidden = !stages.length;
-    $("replay").hidden = !stages.length;
+    if (!$("replay").open) $("replay").hidden = !stages.length;      // open, it stays and plays on
     $("stages").replaceChildren();
     for (const t of stages) {
       const drawn = step($("stages"), t, longest);
@@ -285,6 +285,7 @@
     clearTimeout(playing);
     $("replay").replaceChildren($("replay").querySelector("summary"));
     if ($("replay").open) play(latest);
+    else $("replay").hidden = !measured(latest)[0].length;           // closed, it follows the latest state
   };
   refresh();
   setInterval(refresh, 5000);
