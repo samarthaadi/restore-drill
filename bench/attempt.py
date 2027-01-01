@@ -80,8 +80,19 @@ def run(manifest, chosen=None):
 
 
 def check_app(db, data_dir, facts):
-    """The app_opens check: Memos on the restored copy, offline at 127.0.0.1. Everything that counts runs before it
-    starts, and it is stopped whatever happens. Only counts and fixed words are kept."""
+    """The app_opens check. A fail must happen twice, because a fault of the bench passes and a bad backup fails every
+    time. Only a wrong number of notes is final at once."""
+    first = _try_app(db, data_dir, facts)
+    if first["status"] != "fail" or first["actual"] is not None:
+        return first
+    second = _try_app(db, data_dir, facts)
+    return second if second["status"] == "fail" else \
+        check("app_opens", "error", "the app check failed once and then did not")
+
+
+def _try_app(db, data_dir, facts):
+    """Memos on the restored copy, offline at 127.0.0.1. Everything that counts runs before it starts, and it is
+    stopped whatever happens. Only counts and fixed words are kept."""
     token = expected = None
     if facts is None or facts["active_admins"]:
         try:
@@ -89,9 +100,11 @@ def check_app(db, data_dir, facts):
             token = memos.add_token(db)
         except pg.PgTimeout:
             return _app_problem("error", "the notes could not be counted or the token made in time")
-        except (pg.PgError, ValueError, LookupError):
-            if facts is not None:        # without facts, Memos's tables may be gone: Memos is asked all the same
-                return _app_problem("error", "the notes could not be counted or the token made")
+        except (pg.PgError, ValueError, LookupError) as e:
+            fault = bench_fault(str(e))
+            if fault:                        # otherwise the backup may lack what they need: Memos is asked all the same
+                return check("app_opens", "error",
+                             f"the bench failed ({fault}): the notes could not be counted or the token made")
     if not _port_free(settings.BENCH_MEMOS_PORT):
         return check("app_opens", "error", f"port {settings.BENCH_MEMOS_PORT} is taken")
     try:
@@ -104,19 +117,21 @@ def check_app(db, data_dir, facts):
         return check("app_opens", "error", "the Memos program could not be run")
     try:
         found = memos.check_app(copy, facts, token, expected)
-        if copy.proc.poll() is not None:
-            found = {"status": "fail", "detail": "Memos ended by itself during the checks"}
     except urllib.error.HTTPError as e:      # its body is never read: it may hold note text
         e.close()
         found = {"status": "error" if e.code < 500 else "fail", "detail": f"Memos answered {e.code}"}
-    except LookupError:                      # only without facts: a count or token that can't be made is an error
+    except LookupError:                      # our count or token could not be made
         found = {"status": "fail", "detail": "the app is set up, but there was nothing to list its notes with"}
-    except (OSError, ValueError, http.client.HTTPException) as e:     # no answer; or cut off, or the wrong shape
-        found = {"status": "fail", "detail": "Memos ended by itself during the checks"} if copy.proc.poll() is not None \
-            else {"status": "error", "detail": "Memos did not answer in time"} if isinstance(e, OSError) \
-            else {"status": "fail", "detail": "Memos gave an answer that could not be read"}
+    except OSError:
+        found = {"status": "error", "detail": "Memos did not answer in time"}
+    except (ValueError, http.client.HTTPException):          # cut off, or the wrong shape
+        found = {"status": "fail", "detail": "Memos gave an answer that could not be read"}
     finally:
+        code = copy.proc.poll()
         memos.stop(copy)
+    if code is not None:                     # it was gone before we stopped it: that explains any answer
+        found = {"status": "error", "detail": memos.KILLED} if code < 0 else \
+            {"status": "fail", "detail": "Memos ended by itself during the checks"}
     return _app_problem(**found) if found["status"] != "pass" else check("app_opens", **found)
 
 

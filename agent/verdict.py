@@ -184,7 +184,8 @@ WORDS = {"interrupted": "The drill stopped before it finished.", "box_unavailabl
          "bench_not_isolated": "The test machine was not offline.", "check_missing": "A check gave no result.",
          "bench_suspect": "The last good backup failed too, so the test machine is the likelier fault.",
          "restore_failed": "The newest backup does not restore.", "counts_differ": "Rows are missing after the restore.",
-         "app_did_not_open": "The app does not open.", "photo_files_missing": "Photo files are missing or damaged.",
+         "app_did_not_open": "The app does not open or does not show its notes.",
+         "photo_files_missing": "Photo files are missing or damaged.",
          "replay_not_finished": "The photo repair could not be tried again.",
          "photos_do_not_open": "The photos do not open.", "looks_wrong": "It does not look like the last good backup.",
          "ok": ""}

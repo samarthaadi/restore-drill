@@ -30,8 +30,11 @@ def _env(db, data_dir, addr, port):
             "MEMOS_ADDR": addr, "MEMOS_PORT": str(port)}
 
 
+KILLED = "Memos was killed from outside"         # a negative exit code, as from the out-of-memory killer
+
+
 class Ended(RuntimeError):
-    """Memos ended by itself before it answered (start() raises a plain RuntimeError if it was only too slow)."""
+    """Memos ended by itself before it answered (start() raises a plain RuntimeError if it was too slow or killed)."""
 
 
 def start(db, data_dir, port):
@@ -50,6 +53,8 @@ def start(db, data_dir, port):
         except (OSError, http.client.HTTPException):         # an answer that can't be read: not up yet
             time.sleep(0.05)
     if proc.poll() is not None:
+        if proc.returncode < 0:
+            raise RuntimeError(KILLED)
         raise Ended("Memos ended by itself at the start")
     stop(copy)
     raise RuntimeError(f"Memos did not start within {settings.MEMOS_START_S:g} s")
@@ -120,16 +125,17 @@ FIRST_ADMIN = """(SELECT id FROM "user" WHERE role = 'ADMIN' AND row_status = 'N
 
 def add_token(db, live=False):
     """A new token for the first active admin, added by SQL, so no password is needed. On the live app
-    (LIVE) only if the account has no tokens yet: None if it has. On the bench it may replace them."""
+    (LIVE) only if the account has no tokens yet: None if it has. On the bench it may replace them. It works as
+    memos, never as the superuser: a restored dump can hold code, such as a trigger."""
     token = "memos_pat_" + secrets.token_hex(16)
     value = json.dumps({"tokens": [{"tokenId": TOKEN_ID, "tokenHash": hashlib.sha256(token.encode()).hexdigest(),
                                     "description": "restore drill"}]})
     then = "DO NOTHING" if live else "DO UPDATE SET value = excluded.value"
-    added = pg.psql(pg.env(db, "postgres"), f"""
+    added = pg.psql(pg.env(db, "memos"), f"""
         INSERT INTO user_setting (user_id, key, value) SELECT {FIRST_ADMIN}, 'PERSONAL_ACCESS_TOKENS', :'value'
           WHERE {FIRST_ADMIN} IS NOT NULL
           ON CONFLICT (user_id, key) {then} RETURNING user_id;""", value=value)
-    if not added and not pg.psql(pg.env(db, "postgres"), f"SELECT {FIRST_ADMIN};"):
+    if not added and not pg.psql(pg.env(db, "memos"), f"SELECT {FIRST_ADMIN};"):
         raise LookupError("there is no account to add a token to")
     return token if added else None
 

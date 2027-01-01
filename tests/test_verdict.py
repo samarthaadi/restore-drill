@@ -295,6 +295,8 @@ class Words(unittest.TestCase):
         self.assertEqual(verdict.headline(self.run_record("not_tested", "bench_not_isolated")),
                          "Not tested. The test machine was not offline.")
         self.assertEqual(verdict.headline(self.run_record("no_backup", "none_arrived")), "No backup arrived.")
+        self.assertEqual(verdict.headline(self.run_record("broken", "app_did_not_open")),
+                         "Broken. The app does not open or does not show its notes.")
 
     def test_what_walking_back_found(self):
         found = {"result": "found", "backup_id": "2027-01-01T020003Z", "taken_at": "2027-01-01T02:00:03Z", "tried": 1}

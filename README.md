@@ -42,6 +42,7 @@ The table above has one drill for each bad backup we made. The backup in the 12:
 ## What isn't proven
 
 - Nobody has opened a photo in the restored app on the test computer. Only the photo files are compared, byte for byte.
+- The number of notes the app shows is compared with the same restored copy, not with the live app.
 - There has been one unattended night so far.
 - It is one small app with sample data, so nothing is known about large databases.
 - A loss of a few percent a night stays under the limits, so it would not be caught.
@@ -77,7 +78,7 @@ You need Python 3.11 or later, Postgres 17, Memos 26.11.3 at `.tools/memos`, and
 tests/run.sh
 ```
 
-It starts a throwaway Postgres for each test module and removes it afterwards. It finds Postgres in the usual Homebrew and Debian places, or in `RD_TEST_PG_BIN`, and Chrome in the usual Mac and Linux places, or in `RD_TEST_CHROME`. All 879 tests take about 3 minutes. To run some: `tests/run.sh tests.test_web`.
+It starts a throwaway Postgres for each test module and removes it afterwards. It finds Postgres in the usual Homebrew and Debian places, or in `RD_TEST_PG_BIN`, and Chrome in the usual Mac and Linux places, or in `RD_TEST_CHROME`. All 893 tests take about 3 minutes. To run some: `tests/run.sh tests.test_web`.
 
 ## Licence
 

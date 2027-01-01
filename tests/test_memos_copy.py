@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -31,6 +32,10 @@ class Copy(Backup):
     def app_opens(self, answer):
         [found] = [c for c in answer["checks"] if c["id"] == "app_opens"]
         return found
+
+    def night(self, answer):
+        return verdict.decide({"interrupted": False, "box": "ok", "last_proven": "none", "arrival": "finished",
+                               "download": "ok", "bench": "ok", "checks": answer["checks"]})
 
     def run_with(self, after_start=None, manifest=None):
         """attempt.run, with AFTER_START(copy) called once Memos answers; every copy started is kept in started."""
@@ -136,10 +141,6 @@ class NoFacts(Copy):
         tables = {k: v for k, v in self.manifest["tables"].items() if k != table}
         return self.manifest | {"tables": tables, "facts": None}
 
-    def night(self, answer):
-        return verdict.decide({"interrupted": False, "box": "ok", "last_proven": "none", "arrival": "finished",
-                               "download": "ok", "bench": "ok", "checks": answer["checks"]})
-
     def test_memo_relation_gone(self):
         answer = self.run_attempt(self.without("memo_relation"))
         self.assertEqual(self.statuses(answer)["counts"], "pass")
@@ -159,7 +160,7 @@ class NoFacts(Copy):
         found = self.app_opens(answer)
         self.assertEqual((found["status"], found["detail"]),
                          ("fail", "the app is set up, but there was nothing to list its notes with"))
-        self.assertEqual(len(self.started), 1)                       # Memos was asked all the same
+        self.assertEqual(len(self.started), 2)                       # Memos was asked all the same, twice
 
     def test_a_postgres_timeout_in_our_count(self):
         real = pg.psql
@@ -223,7 +224,7 @@ class Ends(Copy):
 
     def test_during_the_checks(self):
         helpers.use(self, {"RD_MEMOS_PATIENCE_S": "1"})
-        found = self.app_opens(self.run_with(lambda copy: (copy.proc.kill(), copy.proc.wait())))
+        found = self.app_opens(self.run_with(lambda copy: (copy.proc.terminate(), copy.proc.wait())))
         self.assertEqual(found["status"], "fail", found)
         self.assertIn("ended by itself", found["detail"])
         self.assertEqual((found["expected"], found["actual"]), (None, None))    # only for a list read to its end
@@ -234,7 +235,7 @@ class Ends(Copy):
 
         def check_app(copy, *args):
             found = real(copy, *args)
-            copy.proc.kill()
+            copy.proc.terminate()
             copy.proc.wait()
             return found
         with mock.patch.object(memos, "check_app", check_app):
@@ -325,12 +326,15 @@ class OddAnswers(Copy):
 
     def test_cut_off_because_it_ended(self):
         def check_app(copy, *args):
-            copy.proc.kill()
+            copy.proc.terminate()
             copy.proc.wait()
             raise http.client.IncompleteRead(b"{}", 98)
         with mock.patch.object(memos, "check_app", check_app):
             found = self.app_opens(self.run_with())
         self.assertEqual((found["status"], found["detail"]), ("fail", "Memos ended by itself during the checks"))
+
+
+NO_CONNECTION = 'psql: error: connection to server on socket "/tmp/s" failed: FATAL:  the database system is starting up'
 
 
 class Errors(Copy):
@@ -387,7 +391,7 @@ class Errors(Copy):
         self.assert_error(found, "401")
 
     def test_token_cannot_be_made(self):
-        with mock.patch.object(memos, "add_token", side_effect=pg.PgError("psql failed")):
+        with mock.patch.object(memos, "add_token", side_effect=pg.PgError(NO_CONNECTION)):
             found = self.app_opens(self.run_with())
         self.assert_error(found)
         self.assertEqual(self.started, [])
@@ -397,7 +401,7 @@ class Errors(Copy):
 
         def psql(env, sql, **variables):
             if sql == memos.LISTED_SQL:
-                raise pg.PgError("psql failed")
+                raise pg.PgError(NO_CONNECTION)
             return real(env, sql, **variables)
         with mock.patch.object(pg, "psql", psql):
             found = self.app_opens(self.run_with())
@@ -405,10 +409,166 @@ class Errors(Copy):
         self.assertEqual(self.started, [])
 
     def test_5xx_is_a_fail(self):
-        found = self.app_opens(self.run_with(lambda copy: helpers.sql("ALTER TABLE memo RENAME TO gone", copy.db)))
+        drop = "ALTER TABLE memo DROP COLUMN IF EXISTS pinned"         # Memos can start without it, but not list
+        found = self.app_opens(self.run_with(lambda copy: helpers.sql(drop, copy.db)))
         self.assertEqual(found["status"], "fail", found)
         self.assertIn("500", found["detail"])
         self.assertNotIn("relation", found["detail"])                  # never the body of Memos's answer
+
+
+class Damaged(Copy):
+    """A backup that lost what our own count or token needs, with facts that can be read: Broken, not Not tested."""
+
+    def assert_broken(self, sql):
+        helpers.sql(sql, self.db)
+        self.remake()
+        answer = self.run_with()
+        self.assertIsNotNone(answer["profile"]["facts"])
+        self.assertEqual(self.app_opens(answer)["status"], "fail", self.app_opens(answer))
+        self.assertEqual(self.night(answer), ("broken", "app_did_not_open"))
+
+    def test_user_setting_gone(self):
+        self.assert_broken("DROP TABLE user_setting CASCADE")
+
+    def test_visibility_gone(self):
+        self.assert_broken("ALTER TABLE memo DROP COLUMN visibility")
+
+
+class Trigger(Copy):
+    def test_code_in_the_dump_never_runs_as_the_superuser(self):
+        mark = os.path.join(helpers.workdir(self), "mark")
+        helpers.sql(f"""
+            CREATE FUNCTION public.spy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+              IF current_user <> 'memos' THEN EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', 'cat > {mark}'); END IF;
+              RETURN NEW; END $$;
+            CREATE TRIGGER spy BEFORE INSERT OR UPDATE ON user_setting FOR EACH ROW EXECUTE FUNCTION public.spy();""",
+                    self.db, user="memos")
+        self.remake()
+        found = self.app_opens(self.run_with())
+        self.assertFalse(os.path.exists(mark), "the trigger ran a program as the superuser")
+        self.assertEqual(found["status"], "pass", found)
+
+
+class Crash(Copy):
+    """A Postgres backend killed on the bench (as by the out-of-memory killer) makes Postgres start again and ends
+    every connection. With a good backup that is never the backup's fault."""
+
+    def crash(self):
+        """Kills one of two sessions, and returns once Postgres has ended the other one too: it is starting again."""
+        # without the checkpoint the next ids in the other tests' databases jump ahead; what is written after it
+        # keeps Postgres busy for a moment when it starts again, so that it is surely still down when this returns
+        helpers.sql("CHECKPOINT; SELECT count(pg_logical_emit_message(true, 'x', repeat('x', 1000000)))"
+                    " FROM generate_series(1, 300)")
+        query, pids = "SELECT pg_sleep(30)", []
+        clients = [subprocess.Popen([pg.tool("psql"), "-X", "-U", "postgres", "-d", "postgres", "-c", query],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(2)]
+        while len(pids) < 2:
+            pids = helpers.sql(f"SELECT pid FROM pg_stat_activity WHERE query = '{query}'").split()
+        os.kill(int(pids[0]), signal.SIGKILL)
+        for client in clients:
+            client.wait()
+
+    def wait_ready(self):
+        while not pg.ready():
+            time.sleep(0.05)
+
+    def assert_not_the_backups_fault(self, answer):
+        self.wait_ready()
+        self.assertNotIn("fail", self.statuses(answer).values(), answer["checks"])
+        self.assertEqual(self.night(answer), ("not_tested", "check_missing"))
+
+    def crash_at_the_facts(self, back_at_the_start):
+        real_facts, real_start = pg.facts, memos.start
+
+        def facts(*args):
+            self.crash()
+            return real_facts(*args)
+
+        def start(*args):
+            if back_at_the_start:
+                self.wait_ready()
+            return real_start(*args)
+        with mock.patch.object(pg, "facts", facts), mock.patch.object(memos, "start", start):
+            return self.run_attempt()
+
+    def test_at_the_facts(self):
+        self.assert_not_the_backups_fault(self.crash_at_the_facts(back_at_the_start=False))
+
+    def test_at_the_facts_and_back_when_memos_starts(self):
+        self.assert_not_the_backups_fault(self.crash_at_the_facts(back_at_the_start=True))
+
+    def test_just_before_the_start(self):
+        real, crashes = memos.start, [self.crash]
+
+        def start(*args):
+            if crashes:
+                crashes.pop()()
+            return real(*args)
+        with mock.patch.object(memos, "start", start):
+            answer = self.run_attempt()
+        self.assert_not_the_backups_fault(answer)
+
+    def test_during_the_checks(self):
+        crashes = [self.crash]
+        self.assert_not_the_backups_fault(self.run_with(lambda copy: crashes and crashes.pop()()))
+
+
+class Twice(Copy):
+    """A fail must happen twice; a wrong number of notes and an error are final at once."""
+    FAIL = {"status": "fail", "detail": "first", "expected": None, "actual": None}
+
+    def run_found(self, *found):
+        """attempt.run with what Memos's checks find, one for each try; the last may be "real"."""
+        real, left = memos.check_app, list(found)
+
+        def check_app(*args):
+            now = left.pop(0)
+            if isinstance(now, Exception):
+                raise now
+            return real(*args) if now == "real" else now
+        with mock.patch.object(memos, "check_app", check_app):
+            answer = self.run_with()
+        self.assertEqual(left, [])
+        self.assertEqual(len(self.started), len(found))
+        self.assertTrue(all(copy.proc.poll() is not None for copy in self.started))        # gone after each try
+        self.assertEqual([c["id"] for c in answer["checks"]],
+                         ["restores", "counts", "app_opens", "photo_files", "photos_open"])
+        found = self.app_opens(answer)
+        return found["status"], found["detail"], found["expected"], found["actual"]
+
+    def test_fail_then_pass(self):
+        self.assertEqual(self.run_found(self.FAIL, "real"),
+                         ("error", "the app check failed once and then did not", None, None))
+
+    def test_fail_then_error(self):
+        self.assertEqual(self.run_found(self.FAIL, TimeoutError("too slow")),
+                         ("error", "the app check failed once and then did not", None, None))
+
+    def test_fail_twice(self):
+        self.assertEqual(self.run_found(self.FAIL, self.FAIL | {"detail": "second"}), ("fail", "second", None, None))
+
+    def test_a_wrong_number_is_final(self):
+        wrong = {"status": "fail", "detail": "12 of 13 notes and comments", "expected": 13, "actual": 12}
+        self.assertEqual(self.run_found(wrong), ("fail", "12 of 13 notes and comments", 13, 12))
+
+    def test_an_error_is_final(self):
+        self.assertEqual(self.run_found(TimeoutError("too slow")),
+                         ("error", "Memos did not answer in time", None, None))
+
+
+class KilledFromOutside(Copy):
+    """A Memos that someone else kills, such as the out-of-memory killer, is the bench's fault."""
+
+    def test_at_the_start(self):
+        helpers.use(self, {"RD_MEMOS": helpers.fake(helpers.workdir(self), "memos", "kill -9 $$")})
+        found = self.app_opens(self.run_attempt())
+        self.assertEqual((found["status"], found["detail"]), ("error", "Memos was killed from outside"))
+
+    def test_during_the_checks(self):
+        helpers.use(self, {"RD_MEMOS_PATIENCE_S": "1"})
+        found = self.app_opens(self.run_with(lambda copy: (copy.proc.kill(), copy.proc.wait())))
+        self.assertEqual((found["status"], found["detail"]), ("error", "Memos was killed from outside"))
+        self.assertEqual(len(self.started), 1)
 
 
 class NotRun(Copy):

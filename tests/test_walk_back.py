@@ -121,8 +121,8 @@ class WalkBack(Nights):
         self.assert_verdict(run, "broken", "app_did_not_open")
         self.assertEqual(self.tried(run), [bad["backup_id"], good["backup_id"]])
         self.assertEqual(self.proven(run), good["backup_id"])
-        self.assertEqual(run["headline"], "Broken. The app does not open. The newest one that works is from "
-                                          f"{day(good['backup_id'])}.")
+        self.assertEqual(run["headline"], "Broken. The app does not open or does not show its notes. The newest "
+                                          f"one that works is from {day(good['backup_id'])}.")
         [app] = [c for c in run["attempts"][0]["checks"] if c["id"] == "app_opens"]
         self.assertEqual((app["status"], app["detail"]), ("fail", "Memos answered 500"))
         [app] = [c for c in run["attempts"][1]["checks"] if c["id"] == "app_opens"]
