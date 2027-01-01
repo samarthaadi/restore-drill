@@ -1994,6 +1994,11 @@ class Replay(unittest.TestCase):
         self.assertLessEqual(paths.count("/favicon.ico"), 1)                         # own, not the page's
         self.assertEqual(paths.count("/api/state"), 2)                               # at 0 and 5 s
 
+    def test_closed_while_it_plays(self):
+        """Review: closed midway, its timer stops; opened again, it plays once, from the start."""
+        (done,), _ = _played(self, [[500, "click"], [1200, "click"], [1400, "click"], [4000, "snap"]], self.state())
+        self.assertEqual(_text(done["replay"]), DONE)                                # the verdict once
+
     def test_every_track_is_equally_long(self):
         """Review: each row's bar has a track as long as every other's, whatever its time says and before it is there."""
         odd = [{"name": "download", "seconds": 0.0}, {"name": "wipe", "seconds": 1000000},

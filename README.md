@@ -78,7 +78,7 @@ You need Python 3.11 or later, Postgres 17, Memos 26.11.3 at `.tools/memos`, and
 tests/run.sh
 ```
 
-It starts a throwaway Postgres for each test module and removes it afterwards. It finds Postgres in the usual Homebrew and Debian places, or in `RD_TEST_PG_BIN`, and Chrome in the usual Mac and Linux places, or in `RD_TEST_CHROME`. All 893 tests take about 3 minutes. To run some: `tests/run.sh tests.test_web`.
+It starts a throwaway Postgres for each test module and removes it afterwards. It finds Postgres in the usual Homebrew and Debian places, or in `RD_TEST_PG_BIN`, and Chrome in the usual Mac and Linux places, or in `RD_TEST_CHROME`. All 895 tests take about 3 minutes. To run some: `tests/run.sh tests.test_web`.
 
 ## Licence
 

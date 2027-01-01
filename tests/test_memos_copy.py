@@ -451,6 +451,27 @@ class Trigger(Copy):
         self.assertFalse(os.path.exists(mark), "the trigger ran a program as the superuser")
         self.assertEqual(found["status"], "pass", found)
 
+    def test_dropping_our_token_never_runs_code_as_the_superuser(self):
+        """After a Restore the live database is a restored dump too."""
+        mark = os.path.join(helpers.workdir(self), "mark")
+        helpers.sql(f"""
+            CREATE FUNCTION public.spy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+              IF current_user <> 'memos' THEN EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', 'cat > {mark}'); END IF;
+              RETURN COALESCE(NEW, OLD); END $$;
+            CREATE TRIGGER spy BEFORE DELETE OR UPDATE ON user_setting FOR EACH ROW EXECUTE FUNCTION public.spy();""",
+                    self.db, user="memos")
+        tokens = "SELECT value FROM user_setting WHERE key = 'PERSONAL_ACCESS_TOKENS'"
+        memos.add_token(self.db)                                                    # ours alone: deleted
+        memos.drop_token(self.db)
+        self.assertEqual(helpers.sql(tokens, self.db), "")
+        memos.add_token(self.db)                                                    # ours and the owner's: updated
+        helpers.sql("UPDATE user_setting SET value = jsonb_set(value::jsonb, '{tokens}', value::jsonb->'tokens' || "
+                    "'[{\"tokenId\": \"mine\", \"tokenHash\": \"x\"}]')::text WHERE key = 'PERSONAL_ACCESS_TOKENS'",
+                    self.db, user="memos")
+        memos.drop_token(self.db)
+        self.assertEqual([t["tokenId"] for t in json.loads(helpers.sql(tokens, self.db))["tokens"]], ["mine"])
+        self.assertFalse(os.path.exists(mark), "the trigger ran a program as the superuser")
+
 
 class Crash(Copy):
     """A Postgres backend killed on the bench (as by the out-of-memory killer) makes Postgres start again and ends

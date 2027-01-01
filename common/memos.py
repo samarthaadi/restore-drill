@@ -142,8 +142,8 @@ def add_token(db, live=False):
 
 
 def drop_token(db):
-    """Removes our token, and only ours."""
-    pg.psql(pg.env(db, "postgres"), """
+    """Removes our token, and only ours. As memos, like add_token."""
+    pg.psql(pg.env(db, "memos"), """
         DELETE FROM user_setting WHERE key = 'PERSONAL_ACCESS_TOKENS'
            AND jsonb_array_length(value::jsonb -> 'tokens') = 1 AND value::jsonb -> 'tokens' -> 0 ->> 'tokenId' = :'id';
         UPDATE user_setting SET value = jsonb_set(value::jsonb, '{tokens}', (SELECT jsonb_agg(t)
