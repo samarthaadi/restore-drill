@@ -193,8 +193,8 @@
       setTimeout(progress, 2000);
       return;
     }
-    const words = [STATES[p.state], p.error || ""];
-    if (p.state === "error") words.push(p.live_untouched ? "The live app was not touched." : "");
+    const words = [STATES[p.state], p.error];
+    if (p.state === "error" && p.live_untouched) words.push("The live app was not touched.");
     $("restore-said").textContent = words.filter(Boolean).join(" ");
     const steps = $("restore-steps");
     steps.replaceChildren();

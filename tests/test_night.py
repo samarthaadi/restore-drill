@@ -55,6 +55,18 @@ class Night(unittest.TestCase):
         self.lines = out.getvalue().splitlines()
         return code
 
+    def sent_recipes(self):
+        """Wraps bench_client.attempt; the list fills with the recipe of each attempt."""
+        real, sent = night.bench_client.attempt, []
+
+        def attempt(*args, **kwargs):
+            sent.append(kwargs.get("recipe", args[0] if args else None))
+            return real(*args, **kwargs)
+        patcher = mock.patch.object(night.bench_client, "attempt", attempt)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
     def taken_words(self):
         """When this test's backup was taken, as the headline says it: 1 Jan 02:00."""
         at = settings.unstamp(self.manifest["backup_id"])
@@ -781,18 +793,6 @@ class BenchAnswers(unittest.TestCase):
 
 class PhotoNight(Night):
     """Slice 4: the bench checks the photo files with the recipe it is sent."""
-
-    def sent_recipes(self):
-        """Wraps bench_client.attempt; the list fills with the recipe of each attempt."""
-        real, sent = night.bench_client.attempt, []
-
-        def attempt(*args, **kwargs):
-            sent.append(kwargs.get("recipe", args[0] if args else None))
-            return real(*args, **kwargs)
-        patcher = mock.patch.object(night.bench_client, "attempt", attempt)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return sent
 
     def photo_files(self, run):
         return [c for c in run["attempts"][-1]["checks"] if c["id"] == "photo_files"]

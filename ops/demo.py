@@ -179,16 +179,10 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.command == "cut_off":
         return cut_off()
-    if args.command == "destroy":
-        try:
-            return destroy(args.what)
-        except pg.PgError as e:
-            print(f"STOP: {e}")
-            return 1
-    if args.create_owner and not create_owner(settings.MEMOS_URL):
+    if args.command == "seed" and args.create_owner and not create_owner(settings.MEMOS_URL):
         return 1
     try:
-        return seed(args.notes, args.photos)
+        return destroy(args.what) if args.command == "destroy" else seed(args.notes, args.photos)
     except pg.PgError as e:
         print(f"STOP: {e}")
         return 1

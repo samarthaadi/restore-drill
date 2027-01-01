@@ -235,8 +235,7 @@ class Photos(unittest.TestCase):
 
     def setUp(self):
         self.db, self.data = helpers.memos_db(self)
-        helpers.sql("UPDATE attachment SET reference = '/home/sprite/memos-data/assets/' || "
-                    "substring(reference from '[^/]+$')", self.db)            # as on demo-app, not this folder
+        helpers.point_photos(self.db, "/home/sprite/memos-data")      # as on demo-app, not this folder
         helpers.use(self, {"RD_MEMOS_DATA": self.data, "RD_MEMOS": os.environ["RD_TEST_MEMOS"]})
         self.work = helpers.workdir(self)
 

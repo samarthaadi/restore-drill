@@ -15,7 +15,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from agent import ledger, night, web
+from agent import ledger, model, night, web
 from common import settings
 from tests import helpers, test_walk_back, test_web
 
@@ -43,11 +43,6 @@ FACTS = {"verdict": "broken", "reason": "restore_failed",
                     zip(LABELS, ["pass", "pass", "fail"] + ["not_checked"] * 5)],
          "notes_expected": 240, "notes_restored": 0, "error": ERROR, "backup_age_hours": 3}
 ALLOWED = {"model", "max_tokens", "messages", "system", "output_config", "stream", "thinking", "metadata"}
-
-
-def the_model():
-    from agent import model            # here, so that the other tests in this file run before model.py exists
-    return model
 
 
 def need_the_package(test):
@@ -250,14 +245,13 @@ class ModelCase(unittest.TestCase):
         self.fake = FakeModel(self)
         self.entry = connect(self.box, self.fake)
         configure()
-        self.model = the_model()
 
     def explain(self, *answers, facts=FACTS):
         if answers:
             self.fake.answers = list(answers)
         began = time.monotonic()
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            result = self.model.explain(copy.deepcopy(facts))
+            result = model.explain(copy.deepcopy(facts))
         self.seconds = time.monotonic() - began
         return result
 
@@ -299,31 +293,31 @@ class Package(ModelCase):
 
 class Address(ModelCase):
     def test_the_connected_entry(self):
-        self.assertEqual(self.model.address(), self.fake.url + ASK)
+        self.assertEqual(model.address(), self.fake.url + ASK)
 
     def test_a_trailing_slash(self):
         self.entry["gateway_base_url"] += "/"
-        self.assertEqual(self.model.address(), self.fake.url + ASK)
+        self.assertEqual(model.address(), self.fake.url + ASK)
 
     def test_no_connection(self):
         self.box.connections.remove(self.entry)
-        self.assertIsNone(self.model.address())
+        self.assertIsNone(model.address())
 
     def test_only_connected_counts(self):
         self.box.connections.remove(self.entry)       # listed as one nobody has connected: never used
         listed = {"connections": self.box.connections, "restricted": [self.entry], "available": [self.entry]}
         self.box.script = [{"match": "/v1/gateway/list", "body": json.dumps(listed).encode()}]
-        self.assertIsNone(self.model.address())
+        self.assertIsNone(model.address())
 
     def test_gateway_down(self):
         helpers.use(self, {"RD_GATEWAY_URL": f"http://127.0.0.1:{helpers.free_port()}/v1/gateway/list"})
-        self.assertIsNone(self.model.address())
+        self.assertIsNone(model.address())
 
     def test_gateway_unreadable(self):
         for body in (b"{", b"[]", b'{"connections": 5}', b'{"connections": [5]}', b'{"other": []}'):
             with self.subTest(body):
                 self.box.script = [{"match": "/v1/gateway/list", "body": body}]
-                self.assertIsNone(self.model.address())
+                self.assertIsNone(model.address())
 
 
 class Answer(ModelCase):
@@ -534,19 +528,16 @@ class Hello(ModelCase):
 
 
 class Facts(unittest.TestCase):
-    def setUp(self):
-        self.model = the_model()
-
     def test_a_broken_night(self):
-        self.assertEqual(self.model.facts(bad_night()), FACTS)
+        self.assertEqual(model.facts(bad_night()), FACTS)
 
     def test_a_night_without_a_backup(self):
-        self.assertEqual(self.model.facts(no_backup_night()),
+        self.assertEqual(model.facts(no_backup_night()),
                          {"verdict": "not_tested", "reason": "box_unavailable", "checks": [], "notes_expected": None,
                           "notes_restored": None, "error": "", "backup_age_hours": None})
 
     def test_nothing_private(self):
-        text = json.dumps(self.model.facts(bad_night()))
+        text = json.dumps(model.facts(bad_night()))
         for private in (SECRET, "owner", "PRIVATE", "restored-5f0c9a1e", "9f2c41d07a1b", "Traceback", "10.0.0.5",
                         "2027-01-01T050002Z", "2027-01-01T020003Z", "2026-12-31T020003Z", "label for"):
             self.assertNotIn(private, text)
@@ -558,7 +549,7 @@ class Facts(unittest.TestCase):
             "pg_restore: error: connection to server at 10.0.0.5, port 5432 failed\n"
             "pg_restore: error: connection to server at fdaa:0:1a2b::3 failed\n"
             'pg_restore: error: database "restored_5f0c9a1e" does not exist')
-        self.assertEqual(self.model.facts(run)["error"],
+        self.assertEqual(model.facts(run)["error"],
                          'pg_restore: error: could not open file "a file": No such file\n'
                          "pg_restore: error: connection to server at an address, port 5432 failed\n"
                          "pg_restore: error: connection to server at an address failed\n"
@@ -566,15 +557,15 @@ class Facts(unittest.TestCase):
 
     def test_the_instructions(self):
         for verdict in ("broken", "looks_wrong", "no_backup", "not_tested"):     # what each one means
-            self.assertIn(verdict, self.model.SYSTEM)
+            self.assertIn(verdict, model.SYSTEM)
         for said in ("lost for good", "can't be recovered", "no other backup", "digits", "paths"):
-            self.assertIn(said, self.model.SYSTEM)
+            self.assertIn(said, model.SYSTEM)
 
     def test_the_last_20_lines(self):
         lines = [f"pg_restore: error: problem {n}" for n in range(1, 26)]
         run = bad_night()
         run["attempts"][0]["checks"][2]["detail"] = "\n".join(lines)
-        self.assertEqual(self.model.facts(run)["error"], "\n".join(lines[5:]))
+        self.assertEqual(model.facts(run)["error"], "\n".join(lines[5:]))
 
     def test_odd_records(self):
         keys = set(FACTS)
@@ -584,7 +575,7 @@ class Facts(unittest.TestCase):
                     bad_night(attempts=[{**bad_night()["attempts"][0], "checks": odd_checks}]),
                     bad_night(attempts=[{**bad_night()["attempts"][0], "facts": "x", "checks": "x"}])):
             with self.subTest(run):
-                facts = self.model.facts(run)
+                facts = model.facts(run)
                 self.assertEqual(set(facts), keys)
                 json.dumps(facts, allow_nan=False)
                 self.assertNotIn("<b>", json.dumps(facts))
@@ -596,19 +587,14 @@ OLDER = {"backup_id": "2026-12-31T020003Z", "taken_at": "2026-12-31T02:00:03Z", 
          "recipe": helpers.DEFAULT_RECIPE}                            # as drill gives it
 
 
-class Told(unittest.TestCase):
+class Told(ModelCase):
     """_night with a stand-in drill that leaves a fixed outcome, the small Box and the fake model."""
 
     def setUp(self):
-        need_the_package(self)
-        helpers.use(self, {"RD_BASE": helpers.workdir(self), "RD_MODEL_LIB": LIB, "RD_MODEL_TIMEOUT_S": LIMIT})
-        self.box = helpers.SmallBox(self)
-        self.fake = FakeModel(self)
-        self.entry = connect(self.box, self.fake)
+        super().setUp()
         patcher = mock.patch.object(settings, "SPRITE_ENV", helpers.sprite_env(helpers.workdir(self)))
         patcher.start()
         self.addCleanup(patcher.stop)
-        configure()
         self.outcome, self.passed = bad_night(), None
 
     def drill(self, run, pretend=None):
@@ -668,27 +654,24 @@ class Told(unittest.TestCase):
         self.assertIn(NOTE, self.report(run))
 
     def test_the_same_record_in_every_model_case(self):
-        cases = [("normal", lambda stack: None),
-                 ("hangs", lambda stack: self.fake.answers.__setitem__(0, hang)),
-                 ("drips", lambda stack: self.fake.answers.__setitem__(0, drip)),
-                 ("429", lambda stack: self.fake.answers.__setitem__(0, status(429))),
-                 ("500", lambda stack: self.fake.answers.__setitem__(0, status(500))),
-                 ("refusal", lambda stack: self.fake.answers.__setitem__(0, say(TWO, stop="refusal"))),
-                 ("max_tokens", lambda stack: self.fake.answers.__setitem__(0, say(TWO, stop="max_tokens"))),
-                 ("too long", lambda stack: self.fake.answers.__setitem__(0, say(" ".join(["word"] * 61)))),
-                 ("invented number", lambda stack: self.fake.answers.__setitem__(0, say(TWO + " It lost 250 notes."))),
-                 ("empty", lambda stack: self.fake.answers.__setitem__(0, say(""))),
-                 ("no connection", lambda stack: self.box.connections.remove(self.entry)),
-                 ("no package", lambda stack: stack.enter_context(mock.patch.dict(sys.modules, {"anthropic": None}))),
-                 ("no model name", lambda stack: configure(model=""))]
+        cases = [("normal", say(TWO), None), ("hangs", hang, None), ("drips", drip, None),
+                 ("429", status(429), None), ("500", status(500), None),
+                 ("refusal", say(TWO, stop="refusal"), None), ("max_tokens", say(TWO, stop="max_tokens"), None),
+                 ("too long", say(" ".join(["word"] * 61)), None),
+                 ("invented number", say(TWO + " It lost 250 notes."), None), ("empty", say(""), None),
+                 ("no connection", say(TWO), lambda stack: self.box.connections.remove(self.entry)),
+                 ("no package", say(TWO),
+                  lambda stack: stack.enter_context(mock.patch.dict(sys.modules, {"anthropic": None}))),
+                 ("no model name", say(TWO), lambda stack: configure(model=""))]
         results = {}
-        for name, change in cases:
+        for name, answer, change in cases:
             with self.subTest(name), contextlib.ExitStack() as stack:
-                self.fake.answers = [say(TWO)]
+                self.fake.answers = [answer]
                 configure()
                 if self.entry not in self.box.connections:
                     self.box.connections.append(self.entry)
-                change(stack)
+                if change:
+                    change(stack)
                 began = time.monotonic()
                 results[name] = self.night()
                 self.assertLess(time.monotonic() - began, float(LIMIT) + SLACK + 5, name)

@@ -520,17 +520,6 @@ class PhotosAndRecipe(Nights):
                                                "sha256": pg.sha256(files)}}
         return self.add(days, source=(work, manifest))
 
-    def sent_recipes(self):
-        real, sent = night.bench_client.attempt, []
-
-        def attempt(*args, **kwargs):
-            sent.append(kwargs.get("recipe", args[0] if args else None))
-            return real(*args, **kwargs)
-        patcher = mock.patch.object(night.bench_client, "attempt", attempt)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return sent
-
     def test_a_photo_missing_is_broken_and_walks_back(self):
         good, bad = self.add(1), self.without_a_photo(0)
         run = self.drilled()

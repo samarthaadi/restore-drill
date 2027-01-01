@@ -10,7 +10,6 @@ from common import pg, recipe, settings
 
 LABELS = {"restores": "The database restores", "counts": "Row counts match", "app_opens": "The app opens",
           "photo_files": "Photo files are there and undamaged", "photos_open": "Photos open in the app"}
-LATER = {"app_opens": 8, "photo_files": 4, "photos_open": 9}       # not built yet, except photo_files (4)
 
 
 def check(id, status, detail="", expected=None, actual=None):
@@ -69,9 +68,8 @@ def run(manifest, chosen=None):
     if unpacked is None:
         unpacked = recipe.check_files(db, data_dir, manifest["photos"]) if "photos" in manifest else \
             check("photo_files", "not_checked", "this backup is older than the photo check")
-    checks = [restores, counts]
-    checks += [unpacked if id == "photo_files" else check(id, "not_checked", f"comes in slice {n}")
-               for id, n in LATER.items()]
+    checks = [restores, counts, check("app_opens", "not_checked", "comes in slice 8"), unpacked,
+              check("photos_open", "not_checked", "comes in slice 9")]
     timings["checks_s"] = round(time.monotonic() - began, 1)
     return {"state": "done", "step": "checks", "data_dir": data_dir, "checks": checks, "profile": profile,
             "usual_check": usual, "timings": timings, "log": ""}

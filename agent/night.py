@@ -109,7 +109,7 @@ def drill(run, pretend=None):
 
 def _recipe(proven):
     """The recipe every attempt uses: the last proven backup's, or the default."""
-    return proven.get("recipe", recipe.DEFAULT) if proven else recipe.DEFAULT
+    return (proven or {}).get("recipe", recipe.DEFAULT)
 
 
 def _recover_seconds(attempt):

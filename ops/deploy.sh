@@ -103,9 +103,10 @@ echo "lock      waiting until no drill runs on drill-agent"
 on drill-agent flock -w 3600 /home/sprite/rd-data/drill.lock true || stop "a drill still holds its lock. Nothing was sent"
 if [ "$what" = all ] || [ "$what" = app ]; then     # a restart in a restore or a backup would cut it short
   echo "lock      waiting until no backup or restore runs on demo-app"
-  on demo-app flock -w 3600 /home/sprite/rd-app.lock true || stop "a backup or a restore still holds the lock on demo-app. Nothing was sent"
+  on demo-app flock -w 3600 /home/sprite/rd-app.lock true ||
+    stop "a backup or a restore still holds the lock on demo-app. Nothing was sent"
 fi
-refuse_near_run                   # the wait may have run into a window
+refuse_near_run                    # the wait may have run into a window
 [ "$(fingerprint)" = "$tested" ] || stop "files changed since the tests ran. Nothing was sent; run it again"
 case "$what" in
   all)   deploy_agent; deploy_app; update_bench; echo "bench     new clean copy saved and started" ;;

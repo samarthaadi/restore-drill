@@ -20,7 +20,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from agent import ledger, model, verdict
 from common import box, recipe, settings
 
-PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "page.html")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PAGE = os.path.join(ROOT, "web", "page.html")
 HEADLINE_KINDS = ("nightly", "second_chance", "manual")      # wipe checks and rehearsals are never the headline
 # The page's words for each check, fixed here: a label from a record never reaches the page.
 LABELS = {"arrived": "The backup arrived", "same_file": "It is the same file that was made",
@@ -47,8 +48,18 @@ def _number(value):
         return None
 
 
+def _count(value):
+    return value if type(value) is int and value >= 0 else None
+
+
 def _dict(value):
     return value if isinstance(value, dict) else {}
+
+
+def _labelled(checks):
+    """CHECKS as they may be shown: each with its fixed label and a known status."""
+    return [{"label": LABELS[c["id"]], "status": c.get("status") if c.get("status") in STATUSES else "error"}
+            for c in checks]
 
 
 def public_view(run, now):
@@ -71,7 +82,6 @@ def _view(run, now):
               for name, key in STAGES]
     facts = _dict(attempt.get("facts"))
     expected, restored = _dict(facts.get("expected")), _dict(facts.get("restored"))
-    count = lambda value: value if type(value) is int and value >= 0 else None
     looked = _dict(attempt.get("usual_check")).get("list_exit")
     usual = [] if type(looked) is not int else [{"label": "The backup job said", "says": "finished"},
                                                  {"label": "File in Box", "says": "yes"},
@@ -90,12 +100,11 @@ def _view(run, now):
             "No backup has been proven yet." if run.get("last_proven") is None else
             "The last good backup is gone from Box or damaged there." if run.get("last_proven") == {"unusable": True}
             else verdict.WORDS["last_proven_unreadable"],
-            "checks": [{"label": LABELS[c["id"]], "status": c.get("status") if c.get("status") in STATUSES else "error"}
-                       for c in checks],
+            "checks": _labelled(checks),
             "usual_checks": usual, "findings": [f for f in findings if verdict.finding(f)],
             "stages": [s for s in stages if s["seconds"] is not None],
-            "notes_expected": count(expected.get("notes")), "notes_restored": count(restored.get("notes")),
-            "photos_expected": _photo_count(checks, "expected", count(expected.get("photos"))), "photos_opened": None,
+            "notes_expected": _count(expected.get("notes")), "notes_restored": _count(restored.get("notes")),
+            "photos_expected": _photo_count(checks, "expected", _count(expected.get("photos"))), "photos_opened": None,
             "photos_found": _photo_count(checks, "actual", None),
             "explanation": _explanation(run),
             "report_saved": run.get("report_saved") if isinstance(run.get("report_saved"), bool) else None}
@@ -104,8 +113,8 @@ def _view(run, now):
 def _photo_count(checks, key, otherwise):
     """The photo_files check's own count KEY ("actual": how many came back whole; "expected": of how many), only
     if it ran. The facts count photos kept in the database too, which have no file to check."""
-    found = [c.get(key) for c in checks if c["id"] == "photo_files" and c.get("status") in ("pass", "fail")]
-    return found[0] if found and type(found[0]) is int and found[0] >= 0 else otherwise
+    found = [_count(c.get(key)) for c in checks if c["id"] == "photo_files" and c.get("status") in ("pass", "fail")]
+    return found[0] if found and found[0] is not None else otherwise
 
 
 def _explanation(run):
@@ -130,7 +139,6 @@ def state():
 
 TOKEN = secrets.token_urlsafe(32)        # the owner page carries it; new each time the service starts
 OWNER = re.compile(r"\{\{owner\}\}(.*?)\{\{/owner\}\}", re.S)       # the owner's parts of the page
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STEP_NAMES = ("start", "download", "restore", "restore_db", "unpack_files", "checks", "swap")
 FINAL = ("done", "error", "unknown")      # never asked again
 SEND_BY_S = 120                           # after this long since the press, nothing is sent: the owner gave up
@@ -287,7 +295,7 @@ def handler(mode):
             if path == "/healthz":
                 self._send(200, "ok\n")
             elif path == "/api/state":
-                self._send(200, json.dumps(state(), allow_nan=False), {"Content-Type": "application/json"})
+                self._answer(200, state())
             elif path == "/api/restore" and mode == "owner":
                 with LOCK:
                     job_id, shown = job.get("id"), job.get("shown", {})
@@ -295,7 +303,7 @@ def handler(mode):
                     shown = restore_progress(job_id)
                     if shown["state"]:
                         _keep(job, job_id, shown)
-                self._send(200, json.dumps(shown, allow_nan=False), {"Content-Type": "application/json"})
+                self._answer(200, shown)
             elif path == "/":
                 with open(PAGE) as f:
                     page = f.read()
@@ -345,7 +353,7 @@ def handler(mode):
             self._answer(202, {})
 
         def _answer(self, status, answer):
-            self._send(status, json.dumps(answer), {"Content-Type": "application/json"})
+            self._send(status, json.dumps(answer, allow_nan=False), {"Content-Type": "application/json"})
 
         def __getattr__(self, name):
             # Every method but GET, also ones nobody has heard of (the default answer would be 501).

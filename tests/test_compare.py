@@ -275,8 +275,7 @@ class RecordRecipe(unittest.TestCase):
         for recipe in (helpers.DEFAULT_RECIPE, {**helpers.DEFAULT_RECIPE, "origin": "person"}):
             self.put("2026-12-31T050002Z.json", {**Record.GOOD, "recipe": recipe})
             self.assertEqual(ledger.last_good()["recipe"], recipe)
-            for i in list(self.box.files):
-                del self.box.files[i]
+            self.box.files.clear()
 
     def test_refused_is_unreadable(self):
         for recipe in (None, "default", {**helpers.DEFAULT_RECIPE, "steps": [{"type": "shell"}]},
@@ -285,8 +284,7 @@ class RecordRecipe(unittest.TestCase):
                 self.put("2026-12-31T050002Z.json", {**Record.GOOD, "recipe": recipe})
                 with self.assertRaises(ledger.LastGoodUnreadable):
                     ledger.last_good()
-                for i in list(self.box.files):
-                    del self.box.files[i]
+                self.box.files.clear()
 
 
 class RecordInADrill(test_walk_back.Nights):

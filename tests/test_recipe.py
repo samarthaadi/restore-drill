@@ -59,17 +59,12 @@ class Validate(unittest.TestCase):
                 self.refused(r)
 
 
-def rewrite(db, data_dir):
-    """Photo references as on demo-app: the full path into the live folder."""
-    helpers.sql(f"UPDATE attachment SET reference = '{data_dir}/assets/' || substring(reference from '[^/]+$')", db)
-
-
 class Backup(unittest.TestCase):
     """A real backup of the seeded Memos, whose references point into a live folder elsewhere."""
 
     def setUp(self):
         db, self.live = helpers.memos_db(self)
-        rewrite(db, self.live)
+        helpers.point_photos(db, self.live)
         helpers.use(self, {"RD_MEMOS_DATA": self.live, "RD_MEMOS": os.environ["RD_TEST_MEMOS"]})
         self.work = helpers.workdir(self)
         self.manifest = backup.make(self.work, db)

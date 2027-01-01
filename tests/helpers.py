@@ -10,6 +10,7 @@ import atexit
 import base64
 import email
 import email.policy
+import functools
 import hashlib
 import json
 import os
@@ -608,26 +609,30 @@ class LocalBench:
 DEFAULT_RECIPE = {"format": 1, "postgres_major": 17, "origin": "default",
                   "steps": [{"type": "restore_db"}, {"type": "unpack_files"}]}      # as contracts-data says
 OWNER_PASSWORD = "owner-pw-" + secrets.token_hex(6)
-_hash = {}
 
 
+@functools.cache
 def _password_hash():
     """Once per test run: Memos's hash of OWNER_PASSWORD, made by the real Memos on a scratch database."""
-    if "hash" not in _hash:
-        from common import memos, settings
-        db, data_dir = "rd_pw_" + secrets.token_hex(4), tempfile.mkdtemp()
-        sql(f"CREATE DATABASE {db} OWNER memos TEMPLATE template0")
-        with mock.patch.object(settings, "MEMOS", os.environ["RD_TEST_MEMOS"]):
-            copy = memos.start(db, data_dir, free_port())
-        try:
-            request("POST", copy.url + "/api/users", {"Content-Type": "application/json"},
-                    data=json.dumps({"username": "x", "password": OWNER_PASSWORD, "displayName": "X"}).encode())
-        finally:
-            memos.stop(copy)
-        _hash["hash"] = sql("SELECT password_hash FROM \"user\"", db).strip()
-        sql(f"DROP DATABASE {db} WITH (FORCE)")
-        shutil.rmtree(data_dir, True)
-    return _hash["hash"]
+    from common import memos, settings
+    db, data_dir = "rd_pw_" + secrets.token_hex(4), tempfile.mkdtemp()
+    sql(f"CREATE DATABASE {db} OWNER memos TEMPLATE template0")
+    with mock.patch.object(settings, "MEMOS", os.environ["RD_TEST_MEMOS"]):
+        copy = memos.start(db, data_dir, free_port())
+    try:
+        request("POST", copy.url + "/api/users", {"Content-Type": "application/json"},
+                data=json.dumps({"username": "x", "password": OWNER_PASSWORD, "displayName": "X"}).encode())
+    finally:
+        memos.stop(copy)
+    found = sql("SELECT password_hash FROM \"user\"", db).strip()
+    sql(f"DROP DATABASE {db} WITH (FORCE)")
+    shutil.rmtree(data_dir, True)
+    return found
+
+
+def point_photos(db, data_dir):
+    """Photo references as on demo-app: the full path into the live folder DATA_DIR."""
+    sql(f"UPDATE attachment SET reference = '{data_dir}/assets/' || substring(reference from '[^/]+$')", db)
 
 
 class LiveApp:
@@ -644,7 +649,7 @@ class LiveApp:
     def __init__(self, test):
         self.test = test
         self.db, self.data = memos_db(test)
-        sql(f"UPDATE attachment SET reference = '{self.data}/assets/' || substring(reference from '[^/]+$')", self.db)
+        point_photos(self.db, self.data)
         sql(f"UPDATE \"user\" SET password_hash = '{_password_hash()}' WHERE username = 'owner'", self.db)
         self.dir, self.port = workdir(test), free_port()
         self.url, self.copy = f"http://127.0.0.1:{self.port}", None

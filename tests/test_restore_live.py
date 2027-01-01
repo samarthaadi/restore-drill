@@ -22,7 +22,7 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 from app import backup, restore_service
-from common import box, pg, settings
+from common import box, pg, recipe, settings
 from ops import demo
 from tests import helpers
 
@@ -75,10 +75,18 @@ class Live(unittest.TestCase):
         folder = os.path.join(self.app.data, "assets")
         return sorted(os.listdir(folder)) if os.path.isdir(folder) else None
 
+    def asides(self):
+        """The photo folders that earlier restores replaced."""
+        return sorted(n for n in os.listdir(self.app.data) if n.startswith(".assets-before-"))
+
+    def later_notes(self, db=None):
+        """How many notes written after the backup DB (the live one if None) holds."""
+        return helpers.sql(f"SELECT count(*) FROM memo WHERE content = '{AFTER}'", db or self.app.db).strip()
+
     def assert_old_side(self):
         """The live app as it was before the restore: the later note and photo are there, and it answers."""
         self.assertEqual(self.refusing(), [])
-        self.assertEqual(helpers.sql(f"SELECT count(*) FROM memo WHERE content = '{AFTER}'", self.app.db).strip(), "1")
+        self.assertEqual(self.later_notes(), "1")
         self.assertIn("after.png", self.assets())
         self.assertTrue(self.app.answering())
 
@@ -92,7 +100,7 @@ class Live(unittest.TestCase):
     def assert_new_side(self):
         """The live app is the proven backup: the later note and photo are gone."""
         self.assertEqual(self.refusing(), [])
-        self.assertEqual(helpers.sql(f"SELECT count(*) FROM memo WHERE content = '{AFTER}'", self.app.db).strip(), "0")
+        self.assertEqual(self.later_notes(), "0")
         self.assertEqual(int(helpers.sql("SELECT count(*) FROM memo", self.app.db)), self.manifest["tables"]["memo"]["rows"])
         self.assertEqual(self.assets(), self.backup_photos)
         self.assertFalse(os.path.exists(os.path.join(self.app.data, ".thumbnail_cache")))
@@ -148,19 +156,34 @@ class Live(unittest.TestCase):
         self.box_file(name).update(data=data, sha1=hashlib.sha1(data).hexdigest())
         return hashlib.sha256(data).hexdigest()
 
+    def swap_steps(self, step, change):
+        """The swap with CHANGE(the real step) in place of STEP, while the context lasts."""
+        return mock.patch.object(restore_service, "SWAP_STEPS", [
+            (name, change(f) if name == step else f) for name, f in restore_service.SWAP_STEPS])
+
+    def failing(self, step, error):
+        def boom(job):
+            raise error
+        return self.swap_steps(step, lambda real: boom)
+
     def half_done(self, step):
         """A swap killed in place of STEP, its record left as a crash would leave it. Gives the record."""
         job = restore_service.Job(self.ask())
         restore_service.prepare(job)
-        with mock.patch.object(restore_service, "SWAP_STEPS", SwapSteps.failing(None, step, Killed())), \
-                self.assertRaises(Killed):
+        with self.failing(step, Killed()), self.assertRaises(Killed):
             restore_service.swap(job)
         return job.record
 
     def then(self, step, do):
-        """The swap's steps, with DO() run right after STEP."""
-        return [(name, (lambda f: lambda job: (f(job), do())[0])(f)) if name == step else (name, f)
-                for name, f in restore_service.SWAP_STEPS]
+        """The swap with DO() run right after STEP."""
+        return self.swap_steps(step, lambda real: lambda job: (real(job), do()))
+
+    def lock(self):
+        """Takes the lock as a backup holds it, or BlockingIOError."""
+        f = open(settings.APP_LOCK, "a")
+        self.addCleanup(f.close)
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
 
     def manifests(self):
         return [f for f in self.box.files.values() if f["name"] == "manifest.json"]
@@ -190,7 +213,6 @@ class Prepare(Live):
         self.assertNotIn(("stop", "http"), self.app.asked)
 
     def test_the_recipe_is_the_one_shared_with_the_bench(self):
-        from common import recipe
         with mock.patch.object(recipe, "run", wraps=recipe.run) as ran:
             restore_service.prepare(restore_service.Job(self.ask()))
         self.assertEqual(ran.call_count, 1)
@@ -286,14 +308,8 @@ class OneAtATime(Live):
         self.assertEqual(status, 202)
         self.wait(again["job_id"])
 
-    def lock(self):
-        f = open(settings.APP_LOCK, "a")
-        self.addCleanup(f.close)
-        return f
-
     def test_not_while_a_backup_runs(self):
-        held = self.lock()
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)             # as the 02:00 backup holds it
+        self.lock()                                                  # as the 02:00 backup holds it
         self.assertEqual(self.post(self.ask())[0], 409)
         self.assert_untouched()
 
@@ -302,14 +318,13 @@ class OneAtATime(Live):
         status, job = self.post(self.ask())
         self.assertEqual(status, 202)
         with self.assertRaises(BlockingIOError):
-            fcntl.flock(self.lock(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.lock()
         release.set()
         self.wait(job["job_id"])
-        fcntl.flock(self.lock(), fcntl.LOCK_EX | fcntl.LOCK_NB)      # let go once it is done
+        self.lock()                                                  # let go once it is done
 
     def test_cut_off_is_a_backup_too(self):
         held = self.lock()
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         made, real = [], backup.make
         thread = threading.Thread(target=demo.cut_off)
         with redirect_stdout(io.StringIO()), mock.patch.object(backup, "make",
@@ -326,17 +341,15 @@ class OneAtATime(Live):
 
     def test_a_backup_waits_for_a_restore(self):
         held = self.lock()
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        manifests = lambda: [f for f in self.box.files.values() if f["name"] == "manifest.json"]
         codes = []
         thread = threading.Thread(target=lambda: codes.append(backup.main([])))
         with redirect_stdout(io.StringIO()):
             thread.start()
             time.sleep(1.2)                                          # also a new second, so a new backup ID
-            self.assertEqual(len(manifests()), 1)                    # it waits
+            self.assertEqual(len(self.manifests()), 1)               # it waits
             fcntl.flock(held, fcntl.LOCK_UN)
             thread.join(60)
-        self.assertEqual((codes, len(manifests())), ([0], 2))
+        self.assertEqual((codes, len(self.manifests())), ([0], 2))
 
     def test_the_same_job_again(self):
         # the agent sends its own job ID, and sends it again if the first answer got lost: one restore only
@@ -371,8 +384,8 @@ class Swap(Live):
             self.assertTrue(type(s["seconds"]) in (int, float) and s["seconds"] >= 0, s)
         self.assert_new_side()
         [before] = self.names() - self.databases                    # what was replaced is kept
-        self.assertEqual(helpers.sql(f"SELECT count(*) FROM memo WHERE content = '{AFTER}'", before).strip(), "1")
-        [aside] = [n for n in os.listdir(self.app.data) if n.startswith(".assets-before-")]
+        self.assertEqual(self.later_notes(before), "1")
+        [aside] = self.asides()
         self.assertIn("after.png", os.listdir(os.path.join(self.app.data, aside)))
         services = [c for c in self.app.calls() if c[:1] == ["services"]]
         self.assertEqual(services, [["services", "stop", "http"], ["services", "start", "http"]])
@@ -381,7 +394,7 @@ class Swap(Live):
         self.assertEqual(self.restore()["state"], "done")
         self.assertEqual(self.restore()["state"], "done")
         self.assertEqual(len(self.names() - self.databases), 1)
-        self.assertEqual(len([n for n in os.listdir(self.app.data) if n.startswith(".assets-before-")]), 1)
+        self.assertEqual(len(self.asides()), 1)
 
     def test_the_live_database_is_missing(self):
         helpers.sql(f"DROP DATABASE {self.app.db} WITH (FORCE)")
@@ -399,9 +412,7 @@ class Swap(Live):
         # Live, "services stop http" returns while Memos still answers. Nothing may be touched before it is gone.
         self.app.stop_delay = 0.7
         seen = []
-        steps = [(name, (lambda f: lambda job: (seen.append(self.app.answering()), f(job))[1])(f))
-                 if name == "close_db" else (name, f) for name, f in restore_service.SWAP_STEPS]
-        with mock.patch.object(restore_service, "SWAP_STEPS", steps):
+        with self.then("stop_app", lambda: seen.append(self.app.answering())):
             self.assertEqual(self.restore()["state"], "done")
         self.assertEqual(seen, [False])
         self.assert_new_side()
@@ -411,18 +422,12 @@ class SwapSteps(Live):
     def test_the_steps(self):
         self.assertEqual([name for name, _ in restore_service.SWAP_STEPS], SWAP_STEPS)
 
-    def failing(self, step, error):
-        def boom(job):
-            raise error
-        return [(name, boom if name == step else f) for name, f in restore_service.SWAP_STEPS]
-
     def test_a_failure_at_each_step_is_undone(self):
         for step in SWAP_STEPS:
             with self.subTest(step):
                 job = restore_service.Job(self.ask())
                 restore_service.prepare(job)
-                with mock.patch.object(restore_service, "SWAP_STEPS", self.failing(step, RuntimeError("boom"))), \
-                        self.assertRaises(Exception):
+                with self.failing(step, RuntimeError("boom")), self.assertRaises(Exception):
                     restore_service.swap(job)
                 self.assert_old_side()
                 self.assertTrue(os.path.isdir(os.path.join(self.app.data, "assets")))
@@ -431,11 +436,7 @@ class SwapSteps(Live):
     def test_killed_at_each_step_the_next_start_repairs_it(self):
         for step in SWAP_STEPS:
             with self.subTest(step):
-                job = restore_service.Job(self.ask())
-                restore_service.prepare(job)
-                with mock.patch.object(restore_service, "SWAP_STEPS", self.failing(step, Killed())), \
-                        self.assertRaises(Killed):
-                    restore_service.swap(job)
+                self.half_done(step)
                 restore_service.repair()                            # what the next start does first
                 self.assert_old_side()
                 restore_service.repair()                            # and again: nothing more to do
@@ -444,20 +445,13 @@ class SwapSteps(Live):
                 self.assertFalse(os.path.exists(os.path.join(self.app.data, ".restore")))
 
     def test_a_failure_during_undo_is_repaired_at_the_next_start(self):
-        job = restore_service.Job(self.ask())
-        restore_service.prepare(job)
-        with mock.patch.object(restore_service, "SWAP_STEPS", self.failing("assets_in", Killed())), \
-                mock.patch.object(restore_service, "undo", side_effect=Killed()), self.assertRaises(Killed):
-            restore_service.swap(job)
+        with mock.patch.object(restore_service, "undo", side_effect=Killed()):
+            self.half_done("assets_in")
         restore_service.repair()
         self.assert_old_side()
 
     def test_the_service_repairs_when_it_starts(self):
-        job = restore_service.Job(self.ask())
-        restore_service.prepare(job)
-        with mock.patch.object(restore_service, "SWAP_STEPS", self.failing("assets_aside", Killed())), \
-                self.assertRaises(Killed):
-            restore_service.swap(job)
+        self.half_done("assets_aside")
         self.assertFalse(self.app.answering())                       # half done right now: Memos is stopped
         port = helpers.free_port()
         env = {k: v for k, v in os.environ.items() if not k.startswith("RD_")}
@@ -485,8 +479,7 @@ class Repair(Live):
     It acts only on a swap that was recorded as started, never on a guess from what exists."""
 
     def before_copies(self):
-        return (sorted(self.names() - self.databases),
-                sorted(n for n in os.listdir(self.app.data) if n.startswith(".assets-before-")))
+        return sorted(self.names() - self.databases), self.asides()
 
     def test_after_a_successful_restore_it_changes_nothing(self):
         self.assertEqual(self.restore()["state"], "done")
@@ -518,7 +511,6 @@ class Repair(Live):
         self.assert_untouched()
 
     def test_killed_after_the_new_database_exists(self):
-        from common import pg
         self.killed_in_prepare(pg, "restore")
 
     def test_killed_while_unpacking(self):
@@ -552,11 +544,9 @@ class KilledInsideAStep(Live):
         self.assert_old_side()
 
     def test_after_connections_are_refused_before_sessions_end(self):
-        from common import pg
         self.kill(pg, "psql", lambda env, sql, **v: "before" if "pg_terminate_backend" in sql else None)
 
     def test_after_the_databases_are_renamed(self):
-        from common import pg
         self.kill(pg, "psql", lambda env, sql, **v: "after" if "RENAME" in sql.upper() else None)
 
     def test_after_the_photos_are_moved_aside(self):
@@ -579,7 +569,7 @@ class Undo(Live):
         restore_service.repair()
         self.assert_old_side()
         self.assertNotIn("new.png", self.assets())
-        self.assertEqual([n for n in os.listdir(self.app.data) if n.startswith(".assets-before-")], [])
+        self.assertEqual(self.asides(), [])
         self.assertEqual(self.names(), self.databases)
 
     def test_memos_is_stopped_before_anything_is_touched(self):
@@ -613,8 +603,7 @@ class Undo(Live):
         def boom(job):
             down[0] = 3
             raise RuntimeError("boom")
-        steps = [(name, boom if name == "assets_in" else f) for name, f in restore_service.SWAP_STEPS]
-        with mock.patch.object(pg, "psql", flaky), mock.patch.object(restore_service, "SWAP_STEPS", steps):
+        with mock.patch.object(pg, "psql", flaky), self.swap_steps("assets_in", lambda real: boom):
             answer = self.restore()
         self.assertEqual((answer["state"], answer["error"], answer["live_untouched"]),
                          ("error", restore_service.ERRORS["swap"], False), answer)
@@ -700,14 +689,14 @@ class Commit(Live):
     def test_a_note_written_at_once_after_the_start(self):
         note = lambda: helpers.sql("INSERT INTO memo (uid, creator_id, content, visibility) VALUES ('at-once', 1, "
                                    "'written at once', 'PRIVATE')", self.app.db)
-        with mock.patch.object(restore_service, "SWAP_STEPS", self.then("start_app", note)):
+        with self.then("start_app", note):
             answer = self.restore()
         self.assertEqual(answer["state"], "done", answer)
         self.assertEqual(helpers.sql("SELECT count(*) FROM memo WHERE uid = 'at-once'", self.app.db).strip(), "1")
 
     def test_a_memos_that_asks_to_be_set_up_is_undone(self):
         empty = lambda: helpers.sql('DELETE FROM "user"', self.app.db)
-        with mock.patch.object(restore_service, "SWAP_STEPS", self.then("start_app", empty)):
+        with self.then("start_app", empty):
             answer = self.restore()
         self.assertEqual((answer["state"], answer["error"]), ("error", restore_service.ERRORS["opens"]), answer)
         self.assert_old_side()
@@ -719,11 +708,8 @@ class Commit(Live):
         def answering():
             asked.append(1)
             return False if len(asked) == 1 else real()             # a timeout, or a 503, once
-        look = lambda: seen.append(self.app.answering())
-        steps = [(name, (lambda f: lambda job: (look(), f(job))[1])(f)) if name == "close_db" else (name, f)
-                 for name, f in restore_service.SWAP_STEPS]
         with mock.patch.object(restore_service, "_answering", answering), \
-                mock.patch.object(restore_service, "SWAP_STEPS", steps):
+                self.then("stop_app", lambda: seen.append(self.app.answering())):
             self.assertEqual(self.restore()["state"], "done")
         self.assertEqual(seen, [False])
 
@@ -750,7 +736,7 @@ class AfterEarlierRestores(Live):
     def test_a_failed_swap_without_a_live_database(self):
         helpers.sql(f"DROP DATABASE {self.app.db} WITH (FORCE)")
         self.databases = self.names()
-        with mock.patch.object(restore_service, "SWAP_STEPS", SwapSteps.failing(None, "assets_in", RuntimeError("x"))):
+        with self.failing("assets_in", RuntimeError("x")):
             answer = self.restore()
         self.assertEqual((answer["state"], answer["live_untouched"]), ("error", False), answer)
         self.assertEqual(self.names(), self.databases)              # no copies, and no live one made up
@@ -759,13 +745,11 @@ class AfterEarlierRestores(Live):
 
     def test_a_failed_restore_keeps_the_earlier_copies(self):
         self.assertEqual(self.restore()["state"], "done")
-        kept = (self.names(), sorted(n for n in os.listdir(self.app.data) if n.startswith(".assets-before-")))
+        kept = (self.names(), self.asides())
         self.assertEqual(self.restore(dump_sha256="0" * 64)["state"], "error")      # before the swap
-        with mock.patch.object(restore_service, "SWAP_STEPS", SwapSteps.failing(None, "clear_thumbnails",
-                                                                                RuntimeError("x"))):
+        with self.failing("clear_thumbnails", RuntimeError("x")):
             self.assertEqual(self.restore()["state"], "error")       # during the swap
-        self.assertEqual((self.names(), sorted(n for n in os.listdir(self.app.data) if n.startswith(".assets-before-"))),
-                         kept)
+        self.assertEqual((self.names(), self.asides()), kept)
 
     def test_two_restores_in_one_second(self):
         at = settings.now()
@@ -847,7 +831,7 @@ class TheApp(Live):
         self.assertIn(answer["error"], restore_service.ERRORS.values())
         self.assertFalse(self.app.answering())
         self.assertEqual(self.refusing(), [])                       # the data is the old one again
-        self.assertEqual(helpers.sql(f"SELECT count(*) FROM memo WHERE content = '{AFTER}'", self.app.db).strip(), "1")
+        self.assertEqual(self.later_notes(), "1")
 
 
 class Opens(Live):
@@ -906,7 +890,7 @@ class Destroy(Live):
 
     def assert_nothing_destroyed(self):
         self.assertIn(self.app.db, self.names())
-        self.assertEqual(helpers.sql(f"SELECT count(*) FROM memo WHERE content = '{AFTER}'", self.app.db).strip(), "1")
+        self.assertEqual(self.later_notes(), "1")
         self.assertIn("after.png", self.assets())
 
     def test_not_without_yes_really(self):
@@ -937,9 +921,7 @@ class Destroy(Live):
 
     def test_not_while_a_backup_or_a_restore_runs(self):
         self.prove()
-        held = open(settings.APP_LOCK, "a")
-        self.addCleanup(held.close)
-        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.lock()
         began = time.monotonic()
         self.assertNotEqual(self.destroy("notes", "--yes-really"), 0)
         self.assertLess(time.monotonic() - began, 2)                 # it does not wait

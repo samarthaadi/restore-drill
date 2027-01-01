@@ -200,8 +200,9 @@ def markdown(run):
         lines += ["", "## Findings", ""] + [f"- {f}" for f in view["findings"]]
     explained = view.get("explanation")                     # checked again by the view, as on the page
     if explained:
-        lines += ["", "## Explanation", ""] + ([explained["text"], "", "Written by an AI model. Code decided the "
-                                                "verdict."] if explained["text"] else ["Explanation unavailable."])
+        lines += ["", "## Explanation", "", explained["text"] or "Explanation unavailable."]
+        if explained["text"]:
+            lines += ["", "Written by an AI model. Code decided the verdict."]
     if view.get("checks"):
         lines += ["", "## Checks", ""] + [f"- {c['label']}: {c['status']}" for c in view["checks"]]
     if view.get("stages"):

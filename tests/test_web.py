@@ -772,27 +772,22 @@ class Command(unittest.TestCase):
         self.addCleanup(proc.kill)
         return proc
 
-    def test_public(self):
+    def page(self, mode):
+        """(status, body) of the page in MODE, once it has started."""
         port = helpers.free_port()
-        self.run_web("public", str(port))
+        self.run_web(mode, str(port))
         for _ in range(100):
             try:
-                self.assertEqual(helpers.get(f"http://127.0.0.1:{port}/")[0], 200)
-                return
+                return helpers.get(f"http://127.0.0.1:{port}/")
             except OSError:
                 time.sleep(0.05)
-        self.fail("the page did not start")
+        self.fail(f"the {mode} page did not start")
+
+    def test_public(self):
+        self.assertEqual(self.page("public")[0], 200)
 
     def test_owner(self):                  # slice 4: the owner page starts too
-        port = helpers.free_port()
-        self.run_web("owner", str(port))
-        for _ in range(100):
-            try:
-                self.assertIn("<button", helpers.get(f"http://127.0.0.1:{port}/")[1].decode())
-                return
-            except OSError:
-                time.sleep(0.05)
-        self.fail("the owner page did not start")
+        self.assertIn("<button", self.page("owner")[1].decode())
 
     def test_unknown_mode(self):
         self.assertNotEqual(self.run_web("admin", str(helpers.free_port())).wait(5), 0)
