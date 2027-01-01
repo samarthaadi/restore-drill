@@ -33,6 +33,10 @@
 <p class="warn" id="overdue"{{overdue_hidden}}>The drill is overdue: no scheduled drill has run for more than a day.</p>
 <h1 id="headline">{{headline}}</h1>
 <p class="sub" id="sub"></p>
+<div id="explanation"{{explanation_hidden}}>
+  <p id="explanation-text">{{explanation}}</p>
+  <p class="small" id="explanation-note"{{explanation_note_hidden}}>Written by an AI model. Code decided the verdict.</p>
+</div>
 <div class="compare" id="compare" hidden>
   <section>
     <h2>What the usual checks say</h2>
@@ -89,6 +93,10 @@
     if (!compare && s.loss_text && s.verdict) sub.push(s.loss_text);
     if (!compare && notes) sub.push(`${s.notes_restored} of ${s.notes_expected} notes came back.`);
     $("sub").textContent = sub.join(" ");
+    const explained = s.explanation;                          // the model's words: only ever as text
+    $("explanation").hidden = !explained;
+    $("explanation-text").textContent = explained ? explained.text || "Explanation unavailable." : "";
+    $("explanation-note").hidden = !(explained && explained.text);
     $("compare").hidden = !compare;
     $("newest").hidden = !compare;
     const usual = $("usual");

@@ -170,7 +170,8 @@ def _order(name):
 
 def markdown(run):
     """The report for Box. Made only from fixed words and checked values, as on the page (the same checks), so
-    it holds no names, addresses or error text. The loss is the one at drill time, so a second try is the same."""
+    it holds no names, addresses or error text; the model's explanation only once checked. The loss is the one at
+    drill time, so a second try is the same."""
     from agent import web                      # here: web reads the ledger
     finished = _time(run.get("finished_at"))
     view = web.public_view(run, finished or settings.now())
@@ -197,6 +198,10 @@ def markdown(run):
     lines += [f"- {name}: {value}" for name, value in facts if value]
     if view.get("findings"):
         lines += ["", "## Findings", ""] + [f"- {f}" for f in view["findings"]]
+    explained = view.get("explanation")                     # checked again by the view, as on the page
+    if explained:
+        lines += ["", "## Explanation", ""] + ([explained["text"], "", "Written by an AI model. Code decided the "
+                                                "verdict."] if explained["text"] else ["Explanation unavailable."])
     if view.get("checks"):
         lines += ["", "## Checks", ""] + [f"- {c['label']}: {c['status']}" for c in view["checks"]]
     if view.get("stages"):

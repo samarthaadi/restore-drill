@@ -9,7 +9,7 @@ import unittest
 from contextlib import redirect_stdout
 from unittest import mock
 
-from agent import ledger, night, web
+from agent import ledger, model, night, web
 from app import backup
 from common import box, pg, settings
 from ops import demo
@@ -541,6 +541,11 @@ class PhotosAndRecipe(Nights):
                                           f"from {day(good['backup_id'])}.")
         view = web.public_view(run, self.now)
         self.assertEqual((view["photos_expected"], view["photos_found"]), (3, 2))     # how many are there
+        facts = model.facts(run)                                  # what the model is told, and may say, about it
+        self.assertEqual(facts["error"], "2 of 3 photo files are there and undamaged; 1 missing")
+        self.assertEqual(facts["notes_restored"], facts["notes_expected"])
+        self.assertTrue(model.acceptable("2 of the 3 photo files came back and 1 is missing.", facts))
+        self.assertFalse(model.acceptable("7 photo files are missing.", facts))
         self.assertEqual(json.loads(list(self.last_good().values())[0])["backup_id"], good["backup_id"])
 
     def test_the_recipe_of_the_last_proven_one(self):

@@ -68,6 +68,10 @@ BOX_TIMEOUT_S = float(_get("BOX_TIMEOUT_S", "120"))       # one request, uploads
 BOX_PART_BYTES = int(_get("BOX_PART_BYTES", str(32 * 1024 * 1024)))
 MAX_FILE_BYTES = int(_get("MAX_FILE_BYTES", "30000000"))
 
+# The model, through Fly's connection. Its name and prices are in config.json, never here.
+MODEL_LIB = _get("MODEL_LIB", "/home/sprite/rd-lib")           # where the anthropic package is installed
+MODEL_TIMEOUT_S = float(_get("MODEL_TIMEOUT_S", "110"))         # the whole call: retries and a slow stream too
+
 
 def now():
     return datetime.datetime.now(datetime.timezone.utc)

@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from agent import ledger, verdict
+from agent import ledger, model, verdict
 from common import box, recipe, settings
 
 PAGE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web", "page.html")
@@ -95,6 +95,7 @@ def _view(run, now):
             "notes_expected": count(expected.get("notes")), "notes_restored": count(restored.get("notes")),
             "photos_expected": _photo_count(checks, "expected", count(expected.get("photos"))), "photos_opened": None,
             "photos_found": _photo_count(checks, "actual", None),
+            "explanation": _explanation(run),
             "report_saved": run.get("report_saved") if isinstance(run.get("report_saved"), bool) else None}
 
 
@@ -103,6 +104,15 @@ def _photo_count(checks, key, otherwise):
     if it ran. The facts count photos kept in the database too, which have no file to check."""
     found = [c.get(key) for c in checks if c["id"] == "photo_files" and c.get("status") in ("pass", "fail")]
     return found[0] if found and type(found[0]) is int and found[0] >= 0 else otherwise
+
+
+def _explanation(run):
+    """None (nothing shown) unless a bad night asked the model; then {"text": ...}, None meaning "Explanation
+    unavailable". The text is checked again here, against the same facts: the record is not trusted."""
+    if run.get("verdict") == "recoverable" or run.get("explanation") is None:
+        return None
+    text = _dict(run["explanation"]).get("text")
+    return {"text": text if model.acceptable(text, model.facts(run)) else None}
 
 
 def state():
@@ -224,6 +234,11 @@ def handler(mode):
                 page = page.replace("{{planted_hidden}}", "" if shown.get("planted") else " hidden")
                 page = page.replace("{{overdue_hidden}}", "" if shown.get("overdue") else " hidden")
                 page = page.replace("{{report_hidden}}", "" if shown.get("report_saved") is False else " hidden")
+                explained = shown.get("explanation")
+                page = page.replace("{{explanation_hidden}}", "" if explained else " hidden")
+                page = page.replace("{{explanation_note_hidden}}", "" if explained and explained["text"] else " hidden")
+                page = page.replace("{{explanation}}", html.escape(            # last: the text is the model's
+                    (explained["text"] or "Explanation unavailable.") if explained else ""))
                 self._send(200, page, {"Content-Type": "text/html; charset=utf-8"})
             else:
                 self._send(404, "Not found.\n")

@@ -25,6 +25,7 @@ check() {                          # the public page and its JSON, signed out: n
     body=${out%$'\n'*}
     if [ "${out##*$'\n'}" != 200 ]; then echo "FAILED  $path did not answer 200"; bad=1; continue; fi
     if grep -qiF -e "$ORG" <<< "$body"; then echo "FAILED  $path holds the organization's name"; bad=1; fi
+    if [ -n "${MODEL:-}" ] && grep -qiF -e "$MODEL" <<< "$body"; then echo "FAILED  $path holds the model's name"; bad=1; fi
     for word in conn_ sprite.internal heliotrope-ledger; do
       if grep -qiF -e "$word" <<< "$body"; then echo "FAILED  $path holds $word"; bad=1; fi
     done

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from agent import bench_client, ledger, verdict
+from agent import bench_client, ledger, model, verdict
 from common import box, recipe, settings
 
 HEADLINE_KINDS = ("nightly", "second_chance", "manual")      # the kinds that may be the headline
@@ -394,6 +394,10 @@ def _night(args):
     # Restore uses the record in Box, so only a run the page can show as its headline adds one.
     if record and not args.pretend and args.kind in HEADLINE_KINDS and ledger.save_last_good(run, record):
         run["last_proven"] = {"backup_id": record["backup_id"], "taken_at": record["taken_at"], "tried_tonight": True}
+        ledger.save(run)
+    # The verdict is saved: the model only explains it, and a slow or dead model changes nothing but this.
+    if run["verdict"] != "recoverable" and not args.pretend:
+        run["explanation"] = model.explain(model.facts(run)) or {"text": None}
         ledger.save(run)
     if not args.pretend:                       # a rehearsed bad night writes nothing to Box
         run["report_saved"] = ledger.save_report(run)
