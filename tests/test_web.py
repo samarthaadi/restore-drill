@@ -222,6 +222,14 @@ class PhotoLine(unittest.TestCase):
         self.assertIn("photo files are in the backup and undamaged. Not opened in the app.", page)
         self.assertIn("photos_found", page)
 
+    def test_the_line_under_the_columns(self):
+        # Slice 6: on looks_wrong it is the backup Restore uses; after a walk back that is a newly proven one
+        with open(web.PAGE) as f:
+            script = f.read().split("<script>")[1]
+        self.assertRegex(script, r's\.verdict === "looks_wrong"\s*\?\s*"Restore uses the backup from"\s*:\s*'
+                                 r'"The last good backup is from"')
+        self.assertEqual(script.count("The last good backup is from"), 1)
+
 
 class Page(unittest.TestCase):
     def setUp(self):

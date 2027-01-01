@@ -68,6 +68,16 @@ BOX_TIMEOUT_S = float(_get("BOX_TIMEOUT_S", "120"))       # one request, uploads
 BOX_PART_BYTES = int(_get("BOX_PART_BYTES", str(32 * 1024 * 1024)))
 MAX_FILE_BYTES = int(_get("MAX_FILE_BYTES", "30000000"))
 
+# When a backup no longer looks like the last proven one (agent/verdict.py compare). Whole numbers, so exact.
+FALL_ROWS = int(_get("FALL_ROWS", "3"))                   # memo, attachment, user, space: fewer rows by more than
+FALL_PERCENT = int(_get("FALL_PERCENT", "10"))            # this many and this share of the old count
+GROW_ROWS = int(_get("GROW_ROWS", "20"))                  # more rows by more than this many
+GROW_PERCENT = int(_get("GROW_PERCENT", "50"))            # and this share of the old count
+BLANK_ROWS = int(_get("BLANK_ROWS", "5"))                 # a column's blank values: at least this many more
+BLANK_POINTS = int(_get("BLANK_POINTS", "5"))             # and a share higher by more than these points
+EMPTY_NOTES = int(_get("EMPTY_NOTES", "5"))               # notes with no text: more than this many more
+EMPTY_NOTES_PERCENT = int(_get("EMPTY_NOTES_PERCENT", "5"))   # and more than this share of the notes now
+
 # The model, through Fly's connection. Its name and prices are in config.json, never here.
 MODEL_TIMEOUT_S = float(_get("MODEL_TIMEOUT_S", "110"))         # the whole call: tries again and a slow answer too
 

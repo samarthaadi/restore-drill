@@ -327,11 +327,12 @@ def _looks_like(proven, profile, restores, counts):
     """The looks_like_last_proven check, and its findings. Judged only once the restore and the counts passed."""
     if (restores.get("status"), counts.get("status")) != ("pass", "pass"):
         return {**LOOKS_LIKE, "status": "not_checked", "detail": "not run, because an earlier check did not pass"}, []
-    facts, tables = profile.get("facts"), profile.get("tables")
-    if not (isinstance(facts, dict) and all(type(facts.get(k)) is int for k in ("notes", "active_admins"))
-            and isinstance(tables, dict) and all(isinstance(t, dict) for t in tables.values())):
+    restored = {"tables": profile.get("tables"), "facts": profile.get("facts")}
+    if not verdict.comparable(restored):
         return {**LOOKS_LIKE, "status": "error", "detail": "the restored copy's facts could not be read"}, []
-    findings = verdict.emptied(proven, {"tables": tables, "facts": facts})
+    if proven and not verdict.comparable(proven):
+        return {**LOOKS_LIKE, "status": "error", "detail": "the last good record can't be compared"}, []
+    findings = verdict.compare(proven, restored)
     if findings:
         return {**LOOKS_LIKE, "status": "fail", "detail": " ".join(findings)}, findings
     if proven:

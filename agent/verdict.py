@@ -14,6 +14,7 @@ A night is a dict:
 A value that is missing or unknown means the drill didn't get that far: Not tested, never a pass.
 """
 import datetime
+import fractions
 import math
 import re
 import zoneinfo
@@ -241,8 +242,24 @@ def _photos_open(run):
 # What an emptied app lost: the table, and its name in the findings.
 EMPTIED = {"memo": "Notes and comments", "attachment": "Attachments", "user": "Accounts"}
 NO_NOTES, NO_ADMIN = "There are no notes.", "There is no active admin."
-FINDING = re.compile(rf"(?:{re.escape(NO_NOTES)}|{re.escape(NO_ADMIN)}|"
-                     rf"(?:{'|'.join(EMPTIED.values())}): [1-9]\d* in the last good backup, none now\.)")
+# The tables whose rows and blank values are compared, and their names in the findings.
+WATCHED = {"attachment": "Attachments", "memo": "Notes and comments", "space": "Spaces", "user": "Accounts"}
+# Blank in ordinary use, so never a finding. memo.content has its own rule, which leaves out notes with a photo.
+NORMALLY_BLANK = {"memo.space_id", "attachment.blob", "attachment.memo_id", "attachment.reference", "user.email",
+                  "user.nickname", "user.avatar_url", "user.description", "space.description", "space.payload",
+                  "memo.content"}
+NAME = r"[a-z_][a-z0-9_]{0,62}"
+ANOTHER = "(another name)"          # any other name isn't Memos's own, so it could be anything: the page is public
+_NAME = rf"(?:{NAME}|{re.escape(ANOTHER)})"
+_PERCENT, _COUNT = r"(?:\d|[1-9]\d|100)%", r"(?:0|[1-9]\d*)"
+FINDING = re.compile("|".join([
+    re.escape(NO_NOTES), re.escape(NO_ADMIN),
+    rf"(?:{'|'.join(EMPTIED.values())}): [1-9]\d* in the last good backup, none now\.",
+    rf"Note text: {_PERCENT} blank before, {_PERCENT} now\.",
+    rf"(?:{'|'.join(WATCHED.values())}): {_COUNT} in the last good backup, {_COUNT} now\.",
+    rf"Blank values in (?:{'|'.join(WATCHED)})\.{_NAME}: {_PERCENT} before, {_PERCENT} now\.",
+    rf"Table {_NAME} is missing\.", rf"Column {_NAME}\.{_NAME} (?:is missing|has another type)\.",
+    r"New tables: [1-9]\d*\.", rf"New columns in {_NAME}: [1-9]\d*\."]))
 
 
 def emptied(old, new):
@@ -256,8 +273,86 @@ def emptied(old, new):
     return found
 
 
+def _whole(value):
+    return type(value) is int and value >= 0
+
+
+def comparable(side):
+    """True if SIDE (tables and facts) has every part compare() reads, each in its shape. What can't be compared
+    is an error, never a pass."""
+    facts, tables = side.get("facts"), side.get("tables")
+    return (isinstance(facts, dict) and all(_whole(facts.get(k)) for k in ("notes", "active_admins", "empty_notes"))
+            and facts["empty_notes"] <= facts["notes"] and isinstance(tables, dict)
+            and all(isinstance(t, dict) and _whole(t.get("rows")) and isinstance(t.get("columns"), dict)
+                    and all(isinstance(c, dict) and isinstance(c.get("type"), str) and _whole(c.get("blank"))
+                            and c["blank"] <= t["rows"] for c in t["columns"].values())
+                    for t in tables.values()))
+
+
+def _name(name):
+    return name if re.fullmatch(NAME, name) else ANOTHER
+
+
+def _share(part, whole):
+    """PART of WHOLE, exactly; 0 for a table with no rows."""
+    return fractions.Fraction(part, whole) if whole else fractions.Fraction(0)
+
+
+def _percent(part, whole):
+    """PART of WHOLE in whole percent, half up."""
+    return math.floor(_share(part, whole) * 100 + fractions.Fraction(1, 2))
+
+
+def compare(old, new):
+    """Everything emptied() says, then what else shows that NEW, a restored copy, isn't like OLD, the last proven
+    backup: note text, rows, blank values, then tables and columns, each in name order. Both must be comparable().
+    Nothing is said twice, and only names from OLD are said."""
+    found = emptied(old, new)
+    if not old:
+        return found
+    before, now = old["tables"], new["tables"]
+    was, now_facts = old["facts"], new["facts"]
+    rise = now_facts["empty_notes"] - was["empty_notes"]
+    if rise > settings.EMPTY_NOTES and rise * 100 > settings.EMPTY_NOTES_PERCENT * now_facts["notes"]:
+        found.append(f"Note text: {_percent(was['empty_notes'], was['notes'])}% blank before, "
+                     f"{_percent(now_facts['empty_notes'], now_facts['notes'])}% now.")
+    watched = [t for t in sorted(WATCHED) if t in before and t in now]
+    for table in watched:
+        a, b = before[table]["rows"], now[table]["rows"]
+        if table in EMPTIED and a and not b:
+            continue                                         # emptied() said it
+        fell, grew = a - b, b - a
+        if (fell > settings.FALL_ROWS and fell * 100 > settings.FALL_PERCENT * a
+                or grew > settings.GROW_ROWS and grew * 100 > settings.GROW_PERCENT * a):
+            found.append(f"{WATCHED[table]}: {a} in the last good backup, {b} now.")
+    for table in watched:
+        a, b = before[table], now[table]
+        for column in sorted(a["columns"]):
+            old_column, new_column = a["columns"][column], b["columns"].get(column)
+            if f"{table}.{column}" in NORMALLY_BLANK or not new_column or new_column["type"] != old_column["type"]:
+                continue
+            x, y = old_column["blank"], new_column["blank"]
+            rise = (_share(y, b["rows"]) - _share(x, a["rows"])) * 100
+            if rise > settings.BLANK_POINTS and y - x >= settings.BLANK_ROWS:
+                found.append(f"Blank values in {table}.{_name(column)}: {_percent(x, a['rows'])}% before, "
+                             f"{_percent(y, b['rows'])}% now.")
+    found += [f"Table {_name(t)} is missing." for t in sorted(before) if t not in now]
+    if set(now) - set(before):
+        found.append(f"New tables: {len(set(now) - set(before))}.")
+    for table in sorted(set(before) & set(now)):
+        a, b = before[table]["columns"], now[table]["columns"]
+        for column in sorted(a):
+            if column not in b:
+                found.append(f"Column {_name(table)}.{_name(column)} is missing.")
+            elif b[column]["type"] != a[column]["type"]:
+                found.append(f"Column {_name(table)}.{_name(column)} has another type.")
+        if set(b) - set(a):
+            found.append(f"New columns in {_name(table)}: {len(set(b) - set(a))}.")
+    return found
+
+
 def finding(text):
-    """True only for a sentence that emptied() makes."""
+    """True only for a sentence that compare() makes."""
     return isinstance(text, str) and FINDING.fullmatch(text) is not None
 
 

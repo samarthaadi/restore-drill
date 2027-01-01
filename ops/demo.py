@@ -1,6 +1,6 @@
 """Fills the notes app for the demo, plants a broken backup, and destroys it. Runs on demo-app:
-python3 -m ops.demo seed --notes 240 --photos 20, python3 -m ops.demo cut_off, and
-python3 -m ops.demo destroy notes|database --yes-really."""
+python3 -m ops.demo seed --notes 240 --photos 20, python3 -m ops.demo cut_off, python3 -m ops.demo blank_notes,
+and python3 -m ops.demo destroy notes|database --yes-really."""
 import argparse
 import base64
 import datetime
@@ -112,6 +112,40 @@ def cut_off():
     return 0
 
 
+BLANK_DB = "memos_blank"                  # the scratch copy blank_notes makes, next to the live database
+
+
+def blank_notes():
+    """A real backup of a scratch copy of the live database whose note text is blank, so it restores perfectly and
+    only looks wrong. PLANTED.txt says so. The live app is only read; the copy is dropped whatever happens."""
+    with backup.lock(), settings.Awake(), tempfile.TemporaryDirectory() as work:     # a backup: never in a restore
+        try:
+            _drop(BLANK_DB)                                  # left by a run that was killed
+            try:
+                live = os.path.join(work, "live.dump")
+                pg.snapshot_dump(pg.env(settings.MEMOS_DB, "memos"), live)
+                pg.create_db(BLANK_DB)
+                pg.restore(BLANK_DB, live)
+                pg.psql(pg.env(BLANK_DB, "memos"), "UPDATE memo SET content = '';")
+                manifest = backup.make(work, BLANK_DB)
+                backup.send(work, manifest, note="Broken on purpose for the demo by ops.demo blank_notes: the text of "
+                                                 "every note was blanked in a scratch copy of the database, and that "
+                                                 "copy was backed up. The live app was not changed.\n")
+            finally:
+                _drop(BLANK_DB)
+        except (pg.PgError, box.BoxError, OSError, ValueError) as e:
+            print(f"STOP: {e}")
+            return 1
+    print(f"blanked   the note text in a copy: {manifest['facts']['empty_notes']} of {manifest['facts']['notes']} "
+          "notes have none; the live app is unchanged")
+    print(f"uploaded  backups/{manifest['backup_id']} with PLANTED.txt (planted)")
+    return 0
+
+
+def _drop(db):
+    pg.psql(pg.env("postgres", "postgres"), 'DROP DATABASE IF EXISTS :"db" WITH (FORCE);', db=db)
+
+
 def _last_good():
     """True if the Restore button could use the newest last-good record in Box: it has all a restore needs, and
     the backup's folder holds the files with its proven hashes."""
@@ -173,12 +207,15 @@ def main(argv):
     filling.add_argument("--photos", type=int, default=20)
     filling.add_argument("--create-owner", action="store_true")
     sub.add_parser("cut_off", help="upload a backup that is broken on purpose, labelled as planted")
+    sub.add_parser("blank_notes", help="upload a backup of a copy with blank note text, labelled as planted")
     breaking = sub.add_parser("destroy", allow_abbrev=False, help="break the live app on purpose")
     breaking.add_argument("what", choices=["notes", "database"])
     breaking.add_argument("--yes-really", action="store_true", required=True)
     args = parser.parse_args(argv)
     if args.command == "cut_off":
         return cut_off()
+    if args.command == "blank_notes":
+        return blank_notes()
     if args.command == "seed" and args.create_owner and not create_owner(settings.MEMOS_URL):
         return 1
     try:

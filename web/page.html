@@ -113,7 +113,8 @@
     $("restore-verdict").textContent = FIRST[s.verdict] || "";
     $("restore-verdict").className = CLASSES[s.verdict] || "";
     $("restore-notes").textContent = notes ? `${s.notes_expected} notes expected, ${s.notes_restored} came back.` : "";
-    $("newest").textContent = [s.last_proven_at ? `The last good backup is from ${when(s.last_proven_at)}.` : "",
+    const newest = s.verdict === "looks_wrong" ? "Restore uses the backup from" : "The last good backup is from";
+    $("newest").textContent = [s.last_proven_at ? `${newest} ${when(s.last_proven_at)}.` : "",
                                s.loss_text || ""].filter(Boolean).join(" ");
     const findings = $("findings");
     findings.replaceChildren();
