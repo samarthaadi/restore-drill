@@ -108,6 +108,26 @@ class WalkBack(Nights):
         self.assertIn("headline  " + run["headline"], log)
         self.assertNotIn(helpers.SECRET_WORD, log + json.dumps(run))
 
+    def test_newest_does_not_open_next_good(self):
+        # slice 8: it restores with the right row counts, but the app can't list its notes without memo.pinned
+        good = self.add(1)
+        db, _ = helpers.memos_db(self)
+        helpers.sql("ALTER TABLE memo DROP COLUMN pinned", db, user="memos")
+        work = helpers.workdir(self)
+        manifest = backup.make(work, db)
+        helpers.sql(f"DROP DATABASE {db} WITH (FORCE)")             # or the bench would count it as a leftover
+        bad = self.add(0, source=(work, manifest))
+        run = self.drilled()
+        self.assert_verdict(run, "broken", "app_did_not_open")
+        self.assertEqual(self.tried(run), [bad["backup_id"], good["backup_id"]])
+        self.assertEqual(self.proven(run), good["backup_id"])
+        self.assertEqual(run["headline"], "Broken. The app does not open. The newest one that works is from "
+                                          f"{day(good['backup_id'])}.")
+        [app] = [c for c in run["attempts"][0]["checks"] if c["id"] == "app_opens"]
+        self.assertEqual((app["status"], app["detail"]), ("fail", "Memos answered 500"))
+        [app] = [c for c in run["attempts"][1]["checks"] if c["id"] == "app_opens"]
+        self.assertEqual(app["status"], "pass")
+
     def test_the_record_it_leaves(self):
         good, _ = self.add(1), self.add(0, cut=True)
         run = self.drilled()

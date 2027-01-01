@@ -7,7 +7,7 @@ from agent import verdict
 from common import box, settings
 from tests import helpers
 
-PASS = {"restores": "pass", "counts": "pass", "app_opens": "not_checked", "photo_files": "not_checked",
+PASS = {"restores": "pass", "counts": "pass", "app_opens": "pass", "photo_files": "not_checked",
         "photos_open": "not_checked", "looks_like_last_proven": "not_checked"}
 
 
@@ -118,12 +118,17 @@ class Order(unittest.TestCase):
 
 
 class Missing(unittest.TestCase):
+    def test_app_opens_is_built(self):
+        self.assertIn("app_opens", verdict.BUILT)                     # slice 8
+        for status in ("not_checked", None):
+            self.assertNotEqual(verdict.decide(night({"app_opens": status})), ("recoverable", "ok"), status)
+
     def test_missing_check(self):
         for check in verdict.CHECK_ORDER:
             self.assertEqual(verdict.decide(night({check: None})), ("not_tested", "check_missing"), check)
 
     def test_not_checked_where_it_is_not_allowed(self):
-        for check in ("restores", "counts"):
+        for check in ("restores", "counts", "app_opens"):           # app_opens from slice 8
             self.assertEqual(verdict.decide(night({check: "not_checked"})), ("not_tested", "check_missing"), check)
 
     def test_not_checked_where_it_is_allowed(self):
@@ -367,7 +372,7 @@ def faulty(n, statuses):
         return True
     if n["arrival"] != "finished" or n["download"] != "ok" or n["bench"] != "ok":
         return True
-    allowed = {"app_opens", "photos_open"}                             # not built yet
+    allowed = {"photos_open"}                                          # not built yet
     if not n["photo_list"]:                                            # a backup older than the photo check
         allowed.add("photo_files")
     if n["last_proven"] == "none":                                     # nothing to compare with yet

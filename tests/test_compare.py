@@ -197,7 +197,7 @@ class EmptiedNight(LooksWrong):
     def test_facts_that_are_missing_are_no_pass(self):
         manifest = self.add(0)
         checks = [{"id": i, "label": i, "status": s, "detail": "", "expected": None, "actual": None} for i, s in
-                  (("restores", "pass"), ("counts", "pass"), ("app_opens", "not_checked"), ("photo_files", "not_checked"),
+                  (("restores", "pass"), ("counts", "pass"), ("app_opens", "pass"), ("photo_files", "not_checked"),
                    ("photos_open", "not_checked"))]
         for facts in (None, {}, {"notes": 12}, {"active_admins": 1}, {"notes": None, "active_admins": 1},
                       {"notes": "12", "active_admins": True}):
@@ -705,7 +705,7 @@ class LooksWrongNight(LooksWrong):
         self.assertEqual(run["findings"], [self.NOTE_TEXT])
 
     CHECKS = [{"id": i, "label": i, "status": s, "detail": "", "expected": None, "actual": None} for i, s in
-              (("restores", "pass"), ("counts", "pass"), ("app_opens", "not_checked"), ("photo_files", "not_checked"),
+              (("restores", "pass"), ("counts", "pass"), ("app_opens", "pass"), ("photo_files", "not_checked"),
                ("photos_open", "not_checked"))]
 
     def odd(self, side, change):

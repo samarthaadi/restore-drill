@@ -33,6 +33,7 @@ PGREP = _get("PGREP", "pgrep")
 CURL = _get("CURL", "curl")
 MEMOS = _get("MEMOS", "/usr/local/bin/memos")
 MEMOS_START_S = float(_get("MEMOS_START_S", "30"))
+BENCH_MEMOS_PORT = int(_get("BENCH_MEMOS_PORT", "8085"))    # the restored copy's Memos, on the bench, at 127.0.0.1
 MEMOS_DB = _get("MEMOS_DB", "memos")                    # the live app's database, on demo-app
 MEMOS_DATA = _get("MEMOS_DATA", "/home/sprite/memos-data")   # the live app's data folder, on demo-app
 MEMOS_PORT = int(_get("MEMOS_PORT", "8080"))

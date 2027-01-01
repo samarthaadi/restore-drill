@@ -22,7 +22,8 @@ FIELDS = {"headline", "verdict", "reason", "kind", "started_at", "finished_at", 
           "last_proven_at", "loss_text", "checks", "findings", "explanation", "stages", "notes_expected",
           "notes_restored", "photos_expected", "photos_opened", "usual_checks", "investigation", "nights",
           "next_run_at", "overdue", "report_saved",
-          "photos_found"}                       # the contract's list, and nothing else; photos_found from slice 4
+          "photos_found",                       # the contract's list, and nothing else; photos_found from slice 4
+          "app_notes_expected", "app_notes_shown"}                      # slice 8
 SECRETS = ("owner-kim", "10.0.0.5", "sprite.internal", "conn_", "heliotrope-ledger", "memos.dump", "restored-5f0c9a1e",
            "9f2c41d07a1b", "Traceback", "2027-01-01T050002Z", "a1b2c3d", "note text", "@example.com")
 
@@ -43,7 +44,8 @@ def record(**change):
                          "isolation": {"internet": "blocked", "connections": 0},
                          "checks": [check("arrived", "pass"), check("same_file", "pass"), check("restores", "pass"),
                                     check("counts", "pass", detail="13 of 13 tables match"),
-                                    check("app_opens", "not_checked"), check("photo_files", "not_checked"),
+                                    check("app_opens", "pass", detail="240 of 240 notes", expected=240, actual=240),
+                                    check("photo_files", "not_checked"),
                                     check("photos_open", "not_checked"), check("looks_like_last_proven", "not_checked")],
                          "timings": {"download_s": 0.5, "restore_db_s": 0.4, "unpack_files_s": 0.1, "checks_s": 0.6},
                          "facts": {"expected": {"notes": 240, "photos": 20}, "restored": {"notes": 240, "photos": 20}}}],
@@ -78,7 +80,7 @@ class View(unittest.TestCase):
         self.assertEqual(view["last_proven_at"], "2027-01-01T02:00:03Z")
         self.assertEqual(view["recover_seconds"], 1.6)
         self.assertEqual([c["status"] for c in view["checks"]],
-                         ["pass", "pass", "pass", "pass", "not_checked", "not_checked", "not_checked", "not_checked"])
+                         ["pass", "pass", "pass", "pass", "pass", "not_checked", "not_checked", "not_checked"])
         self.assertEqual(view["checks"][3], {"label": "Row counts match", "status": "pass"})
         self.assertEqual(view["stages"][0], {"name": "download", "seconds": 0.5})
         self.assertIn({"name": "wipe", "seconds": 3.1}, view["stages"])
@@ -192,6 +194,40 @@ class View(unittest.TestCase):
         later = web.public_view(run, NOW + dt.timedelta(hours=2))["loss_text"]
         self.assertEqual((early, later), ("If the app broke now, you'd lose at most 4 hours.",
                                           "If the app broke now, you'd lose at most 6 hours."))
+
+
+class AppLine(unittest.TestCase):
+    """Slice 8: "The app opens and shows 240 of 240 notes." From the app_opens check's own two numbers, and only
+    when it passed or failed."""
+
+    def view(self, status, actual, expected=240):
+        run = record()
+        run["attempts"][0]["checks"][4] = check("app_opens", status, expected=expected, actual=actual)
+        found = web.public_view(run, NOW)
+        return found["app_notes_expected"], found["app_notes_shown"]
+
+    def test_counted(self):
+        self.assertEqual(self.view("pass", 240), (240, 240))
+        self.assertEqual(self.view("fail", 238), (240, 238))
+        self.assertEqual(self.view("fail", 0), (240, 0))
+
+    def test_not_claimed(self):
+        self.assertEqual(self.view("error", 240), (None, None))
+        self.assertEqual(self.view("not_checked", None, None), (None, None))
+        self.assertEqual(self.view("pass", None, None), (None, None))        # no active admin: not listed
+        for odd in ("240", True, -1, 2.5, None, [240], float("nan")):
+            self.assertEqual(self.view("pass", odd), (None, None), odd)
+            self.assertEqual(self.view("fail", 238, expected=odd), (None, None), odd)
+        for status in ("odd", None):
+            self.assertEqual(self.view(status, 240), (None, None), status)
+        view = web.public_view(record(attempts=[]), NOW)
+        self.assertEqual((view["app_notes_expected"], view["app_notes_shown"]), (None, None))
+
+    def test_the_words_on_the_page(self):
+        with open(web.PAGE) as f:
+            page = f.read()
+        for words in ("The app opens and shows", "The app shows", "app_notes_expected", "app_notes_shown"):
+            self.assertIn(words, page)
 
 
 class PhotoLine(unittest.TestCase):
@@ -1207,7 +1243,7 @@ class Schedules(Ops):
 CONFIG = {"timezone": "UTC", "backup_at": "02:00", "drill_at": "05:00"}
 SERVING = threading.Lock()              # settings.BASE and settings.now are set for one request at a time
 ORDER = ("brand", "intro", "overdue", "planted", "when", "headline", "loss", "newest", "compare", "sub", "explanation",
-         "checks-title", "findings", "checks", "photos", "stages", "report", "nights-title", "nights", "next", "how",
+         "checks-title", "findings", "checks", "app", "photos", "stages", "report", "nights-title", "nights", "next", "how",
          "code")                        # decision 3, from the top
 FRAME = """<!DOCTYPE html><html><body>
 <iframe src="/" style="width:320px;height:700px;border:0"></iframe>
@@ -1501,6 +1537,8 @@ class Shown(unittest.TestCase):
         self.assertIn("Row counts match yes", doms["recoverable"].shown("checks"))
         self.assertEqual(doms["recoverable"].shown("photos"),
                          "20 of 20 photo files are in the backup and undamaged. Not opened in the app.")
+        self.assertEqual(doms["recoverable"].shown("app"), "The app opens and shows 240 of 240 notes.")     # slice 8
+        self.assertEqual(doms["broken"].shown("app"), "")
         self.assertEqual(doms["recoverable"].shown("stages"),
                          "How long each step took: download 0.5 s · wipe 3.1 s · restore 0.4 s · photos 0.1 s · "
                          "checks 0.6 s")
@@ -1573,11 +1611,29 @@ class Shown(unittest.TestCase):
             self.assertEqual(far.shown(id), doms["nightly"].shown(id), id)
         self.assertEqual(broken()["last_proven"]["taken_at"], "2026-12-31T02:00:03Z")
 
+    def test_the_app_line(self):
+        # slice 8: from the app_opens check's two numbers only; without them, nothing
+        state = _state(_folder(self, good()))
+        doms = _shown({"equal": _server(self, state=state),
+                       "different": _server(self, state={**state, "app_notes_shown": 238}),
+                       "none": _server(self, state={**state, "app_notes_expected": None, "app_notes_shown": None})})
+        self.assertEqual(doms["equal"].shown("app"), "The app opens and shows 240 of 240 notes.")
+        self.assertEqual(doms["different"].shown("app"), "The app shows 238 of 240 notes.")
+        self.assertEqual(doms["none"].shown("app"), "")
+        self.assertIn("Not opened in the app.", doms["equal"].shown("photos"))          # until slice 9
+        self.assertIn("Code checks that every table has as many rows as when the backup was made, that every photo "
+                      "file is unchanged, and that the app opens on the restored copy and lists its notes. Then it "
+                      "decides the verdict.", doms["equal"].shown("how"))
+        for dom in doms.values():
+            self.assert_order(dom)
+
     def test_what_is_not_measured_is_not_shown(self):
         columns = _state(_folder(self, good()))
         plain = {**columns, "usual_checks": []}
         gone = {"notes_expected": ("notes expected", "notes came back"), "notes_restored": ("notes expected", "came back"),
                 "photos_expected": ("photo files",), "photos_found": ("photo files",), "recover_seconds": ("Restored",),
+                "app_notes_expected": ("The app opens and shows", "The app shows"),
+                "app_notes_shown": ("The app opens and shows", "The app shows"),
                 "finished_at": ("Latest drill",), "stages": ("How long each step took",), "next_run_at": ("Next drill",)}
         urls = {}
         for field in gone:
@@ -1624,6 +1680,7 @@ class Shown(unittest.TestCase):
                  "checks": [{"label": label, "status": "error"} for label in web.LABELS.values()],
                  "stages": [{"name": s, "seconds": 12345.6} for s, _ in web.STAGES], "nights": nights,
                  "photos_found": 1000000, "photos_expected": 1000000, "notes_expected": 1000000000,
+                 "app_notes_expected": 1000000000, "app_notes_shown": 999999999,
                  "notes_restored": 1000000000, "report_saved": False, "overdue": True, "planted": True}
         doms = _shown({mode: _server(self, mode=mode, state=state) + "/frame" for mode in ("public", "owner")})
         for mode, dom in doms.items():
@@ -1716,8 +1773,9 @@ class Looks(unittest.TestCase):
         self.assertIn(f"At {at['nightly']} UTC a second computer wipes a third one", how)
         self.assertEqual(sorted(re.findall(r"\d\d:\d\d", how)), sorted([at["backup"], at["nightly"]]))
         said = " ".join(how.split())
-        self.assertIn("Code checks that every table has as many rows as when the backup was made and that every photo "
-                      "file is unchanged, and decides the verdict.", said)                 # not every table's contents
+        self.assertIn("Code checks that every table has as many rows as when the backup was made, that every photo "
+                      "file is unchanged, and that the app opens on the restored copy and lists its notes. Then it "
+                      "decides the verdict. An AI model only explains a bad night in plain words.", said)   # slice 8
         self.assertIn("When we damage a backup on purpose, this page says “Planted by us”.", said)
 
     def test_the_link_and_nothing_from_outside(self):

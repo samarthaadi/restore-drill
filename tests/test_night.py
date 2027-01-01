@@ -99,6 +99,8 @@ class Drill(Night):
                          ["arrived", "same_file", "restores", "counts", "app_opens", "photo_files", "photos_open",
                           "looks_like_last_proven"])
         self.assertEqual(attempt["facts"]["restored"]["notes"], 12)
+        [app] = [c for c in attempt["checks"] if c["id"] == "app_opens"]           # slice 8: on the bench itself
+        self.assertEqual((app["status"], app["expected"], app["actual"]), ("pass", 13, 13))    # 12 notes, 1 comment
         self.assertIsInstance(run["recover_seconds"], (int, float))
         self.assertEqual(self.bench.restores, 2)                  # once at the start of the test, once by the drill
         self.assertIn("verdict   recoverable", "\n".join(self.lines))

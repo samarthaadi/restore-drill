@@ -8,7 +8,7 @@ Every night, Restore Drill restores the newest backup of a notes app on a wiped 
 
 1. At 02:00 UTC the notes app's own backup job ([Memos](https://github.com/usememos/memos) 26.11.3 on Postgres 17) dumps the database, packs the photos, and sends both to Box, with a manifest last.
 2. At 05:00 UTC a second computer downloads the newest backup, wipes a third computer, proves that the wipe happened and that the third computer has no internet, and restores the backup there.
-3. Code checks that every table has as many rows as when the backup was made, compares every photo file byte for byte, and decides the verdict: Recoverable, Restores but looks wrong, Broken, No backup arrived, or Not tested. It doesn't compare every table's contents; the check for Restores but looks wrong compares the data with the last good backup for signs such as blank note text or a large drop. An AI model hosted by NVIDIA only explains a bad night in plain words.
+3. Code checks that every table has as many rows as when the backup was made, compares every photo file byte for byte, opens the app on the restored copy and checks that it lists as many notes as the restored database holds, and decides the verdict: Recoverable, Restores but looks wrong, Broken, No backup arrived, or Not tested. It doesn't compare every table's contents; the check for Restores but looks wrong compares the data with the last good backup for signs such as blank note text or a large drop. An AI model hosted by NVIDIA only explains a bad night in plain words.
 4. If the newest backup is bad, older ones are tried until one works. The page says how many hours of notes would be lost, and the owner can press Restore to put that backup back into the live app. The restored copy is checked before it replaces the live one.
 5. If the 05:00 drill didn't run or ended as Not tested, a second try runs at 06:07 UTC.
 
@@ -41,7 +41,7 @@ The table above has one drill for each bad backup we made. The backup in the 12:
 
 ## What isn't proven
 
-- Nobody has opened the restored app on the test computer, nor a photo in it. Only the photo files are compared, byte for byte.
+- Nobody has opened a photo in the restored app on the test computer. Only the photo files are compared, byte for byte.
 - There has been one unattended night so far.
 - It is one small app with sample data, so nothing is known about large databases.
 - A loss of a few percent a night stays under the limits, so it would not be caught.

@@ -2,11 +2,13 @@
 import os
 import secrets
 import shutil
+import socket
 import tarfile
 import time
+import urllib.error
 import zlib
 
-from common import pg, recipe, settings
+from common import memos, pg, recipe, settings
 
 LABELS = {"restores": "The database restores", "counts": "Row counts match", "app_opens": "The app opens",
           "photo_files": "Photo files are there and undamaged", "photos_open": "Photos open in the app"}
@@ -68,11 +70,69 @@ def run(manifest, chosen=None):
     if unpacked is None:
         unpacked = recipe.check_files(db, data_dir, manifest["photos"]) if "photos" in manifest else \
             check("photo_files", "not_checked", "this backup is older than the photo check")
-    checks = [restores, counts, check("app_opens", "not_checked", "comes in slice 8"), unpacked,
-              check("photos_open", "not_checked", "comes in slice 9")]
+    app = check_app(db, data_dir, profile["facts"]) if counts["status"] == "pass" else \
+        check("app_opens", "not_checked", "not run, because an earlier check did not pass")
+    checks = [restores, counts, app, unpacked, check("photos_open", "not_checked", "comes in slice 9")]
     timings["checks_s"] = round(time.monotonic() - began, 1)
     return {"state": "done", "step": "checks", "data_dir": data_dir, "checks": checks, "profile": profile,
             "usual_check": usual, "timings": timings, "log": ""}
+
+
+def check_app(db, data_dir, facts):
+    """The app_opens check: Memos on the restored copy, offline at 127.0.0.1. Everything that counts runs before it
+    starts, and it is stopped whatever happens. Only counts and fixed words are kept."""
+    token = expected = None
+    if facts and facts["active_admins"]:
+        try:
+            expected = int(pg.psql(pg.env(db, "memos"), memos.LISTED_SQL))
+            token = memos.add_token(db)
+        except (pg.PgError, ValueError, LookupError):
+            return _app_problem("error", "the notes could not be counted or the token made")
+    if not _port_free(settings.BENCH_MEMOS_PORT):
+        return check("app_opens", "error", f"port {settings.BENCH_MEMOS_PORT} is taken")
+    try:
+        copy = memos.start(db, data_dir, settings.BENCH_MEMOS_PORT)
+    except memos.Ended as e:
+        return _app_problem("fail", str(e))
+    except RuntimeError as e:
+        return _app_problem("error", str(e))
+    except OSError:
+        return check("app_opens", "error", "the Memos program could not be run")
+    try:
+        found = memos.check_app(copy, facts, token, expected)
+        if copy.proc.poll() is not None:
+            found = {"status": "fail", "detail": "Memos ended by itself during the checks"}
+    except urllib.error.HTTPError as e:      # its body is never read: it may hold note text
+        e.close()
+        found = {"status": "error" if e.code < 500 else "fail", "detail": f"Memos answered {e.code}"}
+    except LookupError:
+        found = {"status": "error", "detail": "the notes could not be listed without a token"}
+    except ValueError:
+        found = {"status": "fail", "detail": "Memos gave an answer that could not be read"}
+    except OSError:
+        found = {"status": "fail", "detail": "Memos ended by itself during the checks"} if copy.proc.poll() is not None \
+            else {"status": "error", "detail": "Memos did not answer in time"}
+    finally:
+        memos.stop(copy)
+    return _app_problem(**found) if found["status"] != "pass" else check("app_opens", **found)
+
+
+def _app_problem(status, detail, expected=None, actual=None):
+    """A fail is the backup's only if the bench finds nothing wrong with itself."""
+    fault = bench_fault(detail)
+    if fault:
+        return check("app_opens", "error", f"the bench failed ({fault}): {detail}")
+    return check("app_opens", status, detail, expected, actual)
+
+
+def _port_free(port):
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)      # as Memos itself does
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
 
 
 def _quick_look(dump):
