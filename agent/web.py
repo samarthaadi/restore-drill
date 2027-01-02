@@ -110,7 +110,17 @@ def _view(run, now):
             "photos_found": _photo_count(checks, "actual", None),
             "app_notes_expected": app_expected, "app_notes_shown": app_shown,
             "explanation": _explanation(run),
-            "report_saved": run.get("report_saved") if isinstance(run.get("report_saved"), bool) else None}
+            "report_saved": run.get("report_saved") if isinstance(run.get("report_saved"), bool) else None,
+            "accepted_at": _time(_dict(run.get("approved")).get("at"))}          # never the owner's reason
+
+
+def accepted_words(at):
+    """The line under the headline, for AT, a time the view checked: "Accepted by the owner on 1 Jan 2027, 18:00
+    UTC.", or "" without it."""
+    if not at:
+        return ""
+    t = settings.unstamp(at.replace(":", ""))
+    return f"Accepted by the owner on {t.day} {t:%b %Y, %H:%M} UTC."
 
 
 def _photo_count(checks, key, otherwise):
@@ -136,9 +146,14 @@ def _explanation(run):
     return {"text": text if model.acceptable(text, model.facts(run)) else None}
 
 
-def state():
+def state(owner=False):
+    """What /api/state says. The OWNER page's also has the run's ID, which "This is expected" sends back."""
     now = settings.now()
-    view = public_view(ledger.latest(HEADLINE_KINDS), now)
+    run = ledger.latest(HEADLINE_KINDS)
+    view = public_view(run, now)
+    if owner:
+        run_id = (run or {}).get("run_id")
+        view["run_id"] = run_id if isinstance(run_id, str) and settings.RECORD_NAME.match(run_id + ".json") else None
     try:
         schedule = {"nights": ledger.nights(), "overdue": ledger.overdue(now),
                     "next_run_at": ledger.iso(verdict.next_run(now, ledger.done_tonight(now)))}
@@ -166,6 +181,7 @@ REFUSALS = {"none": "No backup has been proven yet, so there is nothing to resto
             "late": "This took too long, so nothing was sent. Press Restore again."}
 WORDS = {FAILED, RESTARTED, PAGE_RESTARTED, *REFUSALS.values(), *recipe.ERRORS.values()}   # all a job may say
 LOCK = threading.RLock()                 # the owner's last restore: one press at a time, and its record
+CHECKING = "The backup is still being checked. Wait for its result."
 
 
 class Refused(Exception):
@@ -294,8 +310,24 @@ def _ask(job, job_id, pressed):
     _keep(job, job_id, shown)
 
 
+def _expect(asked, run_id, reason):
+    """"This is expected", in the background as Restore: Box may take minutes. ASKED, in memory only, says how it
+    went."""
+    try:
+        ledger.approve(run_id, reason)
+        shown = {"state": "done", "error": None}
+    except ledger.Refused as e:
+        shown = {"state": "error", "error": str(e)}
+    except Exception as e:                                 # the details only here, never on the page
+        print(f"expected {run_id!r}: {e!r}", file=sys.stderr, flush=True)
+        shown = {"state": "error", "error": "That did not work."}
+    with LOCK:
+        asked.update(shown)
+
+
 def handler(mode):
     job = _load() if mode == "owner" else {}  # the owner's last restore
+    asked = {}                                # the owner's last "This is expected", since this service started
 
     class Handler(BaseHTTPRequestHandler):
         timeout = settings.REQUEST_TIMEOUT_S
@@ -305,7 +337,7 @@ def handler(mode):
             if path == "/healthz":
                 self._send(200, "ok\n")
             elif path == "/api/state":
-                self._answer(200, state())
+                self._answer(200, state(mode == "owner"))
             elif path == "/preview.png":
                 with open(PREVIEW, "rb") as f:
                     self._send(200, f.read(), {"Content-Type": "image/png"})
@@ -317,6 +349,10 @@ def handler(mode):
                     if shown["state"]:
                         _keep(job, job_id, shown)
                 self._answer(200, shown)
+            elif path == "/api/expected" and mode == "owner":
+                with LOCK:
+                    shown = dict(asked)
+                self._answer(200, shown)
             elif path == "/":
                 with open(PAGE) as f:
                     page = f.read()
@@ -324,6 +360,7 @@ def handler(mode):
                 page = OWNER.sub(lambda m: m[1].replace("{{token}}", TOKEN) if mode == "owner" else "", page)
                 shown = state()                                       # the page also works without JavaScript
                 page = page.replace("{{headline}}", html.escape(shown["headline"]))
+                page = page.replace("{{accepted}}", html.escape(accepted_words(shown.get("accepted_at"))))
                 page = page.replace("{{planted_hidden}}", "" if shown.get("planted") else " hidden")
                 page = page.replace("{{overdue_hidden}}", "" if shown.get("overdue") else " hidden")
                 page = page.replace("{{report_hidden}}", "" if shown.get("report_saved") is False else " hidden")
@@ -352,6 +389,8 @@ def handler(mode):
                                  start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL)
                 return self._answer(202, {})
+            if self.path == "/api/expected":
+                return self._expected(body)
             if self.path != "/api/restore":
                 return self._answer(404, {"error": "Not found."})
             if not (isinstance(body, dict) and body.get("type_name") == "memos"):
@@ -363,6 +402,19 @@ def handler(mode):
                 job.update(id=job_id, shown=_shown("asking", live_untouched=True))
                 settings.write_json(_job_path(), job)
             threading.Thread(target=_ask, args=(job, job_id, time.monotonic()), daemon=True).start()
+            self._answer(202, {})
+
+        def _expected(self, body):
+            """Checks the press of "This is expected", then asks for it in the background."""
+            if not (isinstance(body, dict) and ledger.reason(body.get("reason"))):
+                return self._answer(400, {"error": ledger.REFUSED["reason"]})
+            if not isinstance(body.get("run_id"), str):
+                return self._answer(400, {"error": ledger.REFUSED["newer"]})
+            with LOCK:
+                if asked.get("state") == "asking":
+                    return self._answer(409, {"error": CHECKING})
+                asked.update(state="asking", error=None, run_id=body["run_id"])     # the answer is about this one
+            threading.Thread(target=_expect, args=(asked, body["run_id"], body["reason"]), daemon=True).start()
             self._answer(202, {})
 
         def _answer(self, status, answer):

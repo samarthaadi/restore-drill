@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import re
+import tempfile
 
 from agent import verdict
 from common import box, recipe, settings
@@ -179,6 +180,8 @@ def markdown(run):
     lines = ["# Restore Drill report", "", f"**{view['headline']}**", ""]
     if view.get("planted"):
         lines += ["Planted by us for the demo.", ""]
+    if view.get("accepted_at"):                # a report written after the owner accepted it
+        lines += [web.accepted_words(view["accepted_at"]), ""]
     backup_id = run.get("backup_id") if _stamp(run.get("backup_id")) else None
     facts = [("Verdict", view.get("verdict") and f"{view['verdict']} ({view.get('reason')})"),
              ("Kind", view.get("kind")), ("Started", view.get("started_at")), ("Finished", view.get("finished_at")),
@@ -289,28 +292,37 @@ def last_good():
     except ValueError:                         # not JSON, or not text
         raise LastGoodUnreadable(f"last-good/{newest['name']} is not JSON")
     try:
+        high = record.get("high_water", {})             # none: each table's own rows (records before slice 10)
         readable = (record["format"] == 1 and _stamp(record["backup_id"]) is not None
                     and _time(record["taken_at"]) is not None
                     and all(night.SHA256.match(str(record[k])) for k in ("dump_sha256", "files_sha256"))
-                    and night._counts(record["tables"]) and isinstance(record["facts"], dict))
+                    and night._counts(record["tables"]) and isinstance(record["facts"], dict)
+                    and isinstance(high, dict)
+                    and all(t in verdict.WATCHED and verdict._whole(n) for t, n in high.items()))
         if "recipe" in record:                 # what Restore and the bench will run (slice 4); none is the default
             recipe.validate(record["recipe"], {})
-    except (KeyError, TypeError, recipe.RecipeRefused):
+    except (KeyError, TypeError, AttributeError, recipe.RecipeRefused):      # also a record that isn't a dict
         readable = False
     if not readable:
         raise LastGoodUnreadable(f"last-good/{newest['name']} has the wrong shape")
     return record
 
 
+def _record(run_id, manifest, at, approved=None):
+    """The last-good record of the backup of MANIFEST, proven AT by the run RUN_ID, with MANIFEST["recipe"] and
+    MANIFEST["high_water"] (their callers add them). The one place such a record is made."""
+    return {"format": 1, "backup_id": manifest["backup_id"], "taken_at": manifest["taken_at"], "proven_at": iso(at),
+            "run_id": run_id, "dump_sha256": manifest["dump"]["sha256"], "files_sha256": manifest["files"]["sha256"],
+            "tables": manifest["tables"], "facts": manifest["facts"], "recipe": manifest["recipe"],
+            "photos": "pass" if "photos" in manifest else "not_checked",      # it passed: with a list, they did
+            "high_water": manifest["high_water"], "approved": approved}
+
+
 def save_last_good(run, manifest):
-    """Adds last-good/<run_id>.json for the backup of MANIFEST, which passed tonight with MANIFEST["recipe"] (drill
-    adds it). Never replaces. True if it is in Box; a Box problem is only printed, because the verdict doesn't
-    depend on it."""
-    record = {"format": 1, "backup_id": manifest["backup_id"], "taken_at": manifest["taken_at"],
-              "proven_at": iso(settings.now()), "run_id": run["run_id"], "dump_sha256": manifest["dump"]["sha256"],
-              "files_sha256": manifest["files"]["sha256"], "tables": manifest["tables"], "facts": manifest["facts"],
-              "recipe": manifest["recipe"],
-              "photos": "pass" if "photos" in manifest else "not_checked"}      # it passed: with a list, they did
+    """Adds last-good/<run_id>.json for the backup of MANIFEST, which passed tonight with MANIFEST["recipe"] and
+    keeps MANIFEST["high_water"] (drill adds both). Never replaces. True if it is in Box; a Box problem is only
+    printed, because the verdict doesn't depend on it."""
+    record = _record(run["run_id"], manifest, settings.now())
     try:
         folder = box.folder("last-good", box.folder(settings.BOX_ROOT, "0"))
         box.upload(folder, run["run_id"] + ".json", json.dumps(record, indent=1).encode())
@@ -319,3 +331,107 @@ def save_last_good(run, manifest):
         return False
     print(f"last good last-good/{run['run_id']}.json, backup {manifest['backup_id']}")
     return True
+
+
+# Slice 10: the owner says a change is real ("This is expected").
+REFUSED = {"reason": "Type a reason, up to 300 characters.",
+           "running": "A drill is running. Wait for its result, then try again.",
+           "newer": "There is a newer result. Reload the page.",
+           "photos": "The photos in this backup do not open, so it can't be accepted.",
+           "only": "Only a backup that restores but looks wrong can be accepted.",
+           "planted": "We broke this backup on purpose, so it can't be accepted.",
+           "unreadable": "The last good record in Box can't be read, so nothing was changed.",
+           "not_newer": "This backup is not newer than the last good one, so it can't be accepted.",
+           "gone": "This backup can't be read in Box any more, so it can't be accepted.",
+           "empty": "The app was empty when this backup was made, so it can't be accepted.",
+           "box": "Box can't be reached right now, so nothing was changed.",
+           "unconfirmed": "Box did not confirm it. Try again."}
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+class Refused(Exception):
+    """It can't be accepted, and nothing was changed. The message is fixed words."""
+
+
+def reason(typed):
+    """TYPED without the spaces around it, or None if it can't be the owner's reason."""
+    typed = typed.strip() if isinstance(typed, str) else ""
+    return typed if 0 < len(typed) <= 300 and not CONTROL.search(typed) else None
+
+
+def approve(run_id, typed):
+    """The owner says the change that made RUN_ID, the newest result, look wrong is real. Its backup becomes the
+    last proven one: a new last-good record, named after this moment, whose high water starts again at its own
+    rows. Then the run's record says so; its verdict stays. Holds the drill's lock throughout. Refused, with fixed
+    words, when it can't be accepted, and then nothing was changed."""
+    why = reason(typed)
+    if why is None:
+        raise Refused(REFUSED["reason"])
+    try:
+        with lock(), settings.Awake():         # lock first: one refused must not release the holder's keep-awake
+            _approve(run_id, why)
+    except Locked:
+        raise Refused(REFUSED["running"])
+
+
+def _approve(run_id, why):
+    from agent import night                    # here: night reads the ledger
+    name, run = next(((n, r) for n, r in _records()
+                      if r.get("kind") in night.HEADLINE_KINDS and r.get("state") == "done"), (None, None))
+    if name != f"{run_id}.json":
+        raise Refused(REFUSED["newer"])
+    if isinstance(run.get("approved"), dict):
+        return                                 # done already
+    if run.get("reason") == "photos_do_not_open":
+        raise Refused(REFUSED["photos"])
+    if (run.get("verdict"), run.get("reason")) != ("looks_wrong", "looks_wrong"):
+        raise Refused(REFUSED["only"])
+    if run.get("planted"):
+        raise Refused(REFUSED["planted"])
+    backup_id = run.get("backup_id")
+    try:
+        current = last_good()
+        if current and current["backup_id"] == backup_id and current.get("approved"):
+            return _accepted(name, run, current)        # an earlier press got through, but not the run's record
+        if current and current["backup_id"] >= backup_id:
+            raise Refused(REFUSED["not_newer"])
+        found = [b for b in box.backups() if b.backup_id == backup_id]
+        if found and "PLANTED.txt" in found[0].files:
+            raise Refused(REFUSED["planted"])
+        if not found or not {"memos.dump", "files.tar.gz"} <= set(found[0].files):
+            raise Refused(REFUSED["gone"])
+        with tempfile.TemporaryDirectory(dir=night._work_folder()) as work:
+            manifest = json.loads(night._fetch(found[0], "manifest.json", work))
+    except LastGoodUnreadable:
+        raise Refused(REFUSED["unreadable"])
+    except (KeyError, ValueError, box.TransferFailed):       # no manifest, not JSON, or damaged on the way twice
+        raise Refused(REFUSED["gone"])
+    except box.BoxError:
+        raise Refused(REFUSED["box"])
+    if not (night.readable(manifest, backup_id) and verdict.comparable(manifest)):
+        raise Refused(REFUSED["gone"])
+    if verdict.emptied(None, manifest):        # only its two facts: a whole table may go on purpose
+        raise Refused(REFUSED["empty"])
+    at = settings.now()
+    record = _record(run_id, {**manifest, "recipe": night._recipe(current),
+                              "high_water": verdict.raise_high_water(None, manifest)},
+                     at, approved={"at": iso(at), "reason": why})
+    try:
+        box.upload(box.folder("last-good", box.folder(settings.BOX_ROOT, "0")), settings.stamp(at) + ".json",
+                   json.dumps(record, indent=1).encode())
+    except box.BoxError:
+        try:
+            record = last_good()               # its answer may be all that was lost
+        except (LastGoodUnreadable, box.BoxError):
+            record = None
+        if not (record and record["backup_id"] == backup_id and record.get("approved")):
+            raise Refused(REFUSED["unconfirmed"])
+    _accepted(name, run, record)
+
+
+def _accepted(name, run, record):
+    """The run's record says that the backup of RECORD, a last-good record in Box, was accepted, and is now the
+    last proven one. It didn't pass tonight."""
+    run.update(approved=record["approved"], last_proven={"backup_id": record["backup_id"],
+                                                          "taken_at": record["taken_at"], "tried_tonight": False})
+    settings.write_json(os.path.join(_folder(), name), run)

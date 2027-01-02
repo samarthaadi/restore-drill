@@ -25,6 +25,12 @@ def day(text):
     return f"{at.day} {at:%b}, {at:%H:%M} UTC"
 
 
+def rows(manifest, **change):
+    """The rows of the backup of MANIFEST in the four tables a high water holds, changed by CHANGE."""
+    return {**{t: manifest["tables"][t]["rows"] for t in ("memo", "attachment", "user", "space")
+               if t in manifest["tables"]}, **change}
+
+
 class Nights(test_night.Night):
     """Several nights of backups in the small Box. Tonight's is day 0, the night before is day 1, and so on."""
 
@@ -50,14 +56,14 @@ class Nights(test_night.Night):
             del self.box.files[i]
         return manifest
 
-    def prove(self, manifest, run_id="2026-12-01T050002Z"):
-        """Puts a last-good record for this backup in Box, as an earlier drill would have."""
+    def prove(self, manifest, run_id="2026-12-01T050002Z", **extra):
+        """Puts a last-good record for this backup in Box, as an earlier drill would have, with EXTRA in it."""
         root = self.box.folder_named("restore-drill")
         parent = self.box.folder_named("restore-drill", "last-good") or self.box.add_folder("last-good", root)
         record = {"format": 1, "backup_id": manifest["backup_id"], "taken_at": manifest["taken_at"],
                   "proven_at": "2026-12-01T05:00:41Z", "run_id": run_id, "dump_sha256": manifest["dump"]["sha256"],
                   "files_sha256": manifest["files"]["sha256"], "tables": manifest["tables"],
-                  "facts": manifest["facts"], "photos": "not_checked"}
+                  "facts": manifest["facts"], "photos": "not_checked", **extra}
         self.box.add_file(run_id + ".json", parent, json.dumps(record).encode())
         return record
 
@@ -138,7 +144,8 @@ class WalkBack(Nights):
         self.assertEqual(record, {"format": 1, "backup_id": good["backup_id"], "taken_at": good["taken_at"],
                                   "run_id": run["run_id"], "dump_sha256": good["dump"]["sha256"],
                                   "files_sha256": good["files"]["sha256"], "tables": good["tables"],
-                                  "facts": good["facts"], "photos": "pass", "recipe": helpers.DEFAULT_RECIPE})   # slice 4
+                                  "facts": good["facts"], "photos": "pass", "recipe": helpers.DEFAULT_RECIPE,   # slice 4
+                                  "high_water": rows(good), "approved": None})                               # slice 10
 
     def test_the_page_shows_the_newest_backup_not_the_older_one(self):
         good, _ = self.add(1), self.add(0, cut=True)
@@ -585,6 +592,46 @@ class PhotosAndRecipe(Nights):
         run = self.drilled()
         self.assert_verdict(run, "recoverable", "ok")
         self.assertEqual(ledger.last_good()["photos"], "not_checked")     # the page must not claim the photos
+
+
+class HighWater(Nights):
+    """Slice 10: every new record has a high water, raised from the record it was compared with, and approved: null."""
+
+    def new_record(self, run):
+        return json.loads(self.last_good()[run["run_id"] + ".json"])
+
+    def test_a_first_good_night(self):
+        tonight = self.add(0)
+        record = self.new_record(self.drilled())
+        self.assertEqual((record["high_water"], record["approved"]), (rows(tonight), None))
+        self.assertEqual(set(record["high_water"]), {"memo", "attachment", "user", "space"})
+
+    def test_the_next_night_raises_it_and_a_lower_count_does_not_lower_it(self):
+        known = self.add(1)
+        memo, attachment = known["tables"]["memo"]["rows"], known["tables"]["attachment"]["rows"]
+        self.prove(known, high_water=rows(known, memo=memo + 1, attachment=attachment - 1))
+        self.add(0)
+        run = self.drilled()
+        self.assert_verdict(run, "recoverable", "ok")             # one note fewer than the highest is no loss
+        self.assertEqual(self.new_record(run)["high_water"], rows(known, memo=memo + 1))
+        self.add(-1 / 24)
+        self.assertEqual(self.new_record(self.drilled())["high_water"], rows(known, memo=memo + 1))
+
+    def test_an_older_one_found_by_walking_back_starts_again(self):
+        at = self.taken - dt.timedelta(hours=6)
+        good, _ = self.add(1), self.add(0, cut=True)
+        gone = {**self.manifest, "backup_id": settings.stamp(at), "taken_at": ledger.iso(at)}
+        self.prove(gone, high_water=rows(gone, memo=500))         # gone from Box: nothing was compared with it
+        run = self.drilled()
+        self.assertEqual(self.proven(run), good["backup_id"])
+        self.assertEqual(self.new_record(run)["high_water"], rows(good))
+        before = self.last_good()
+        run = self.drilled()                                      # the same night again: the found one passes again
+        self.assert_verdict(run, "broken", "restore_failed")
+        self.assertEqual(run["walk_back"]["result"], "found", self.lines)
+        self.assertEqual(run["last_proven"], {"backup_id": good["backup_id"], "taken_at": good["taken_at"],
+                                              "tried_tonight": True})
+        self.assertEqual(self.last_good(), before)
 
 
 class CutOff(unittest.TestCase):

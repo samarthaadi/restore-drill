@@ -103,8 +103,9 @@ def drill(run, pretend=None):
     if proven and proven["backup_id"] == passed["backup_id"]:
         run["last_proven"]["tried_tonight"] = True
         return None, walked
-    # the walk gets past the last proven one only if it is gone or damaged
-    return {**passed, "recipe": _recipe(proven)}, walked
+    # the walk gets past the last proven one only if it is gone or damaged; an older one was compared with nothing
+    compared = proven if proven and proven["backup_id"] <= passed["backup_id"] else None
+    return {**passed, "recipe": _recipe(proven), "high_water": verdict.raise_high_water(compared, passed)}, walked
 
 
 def _recipe(proven):
@@ -361,13 +362,12 @@ def _arguments(argv):
 
 def main(argv):
     args = _arguments(argv)
-    with settings.Awake():
-        try:
-            with ledger.lock():
-                return _night(args)
-        except ledger.Locked as e:
-            print(f"STOP: {e}. Nothing was done.")
-            return 1
+    try:
+        with ledger.lock(), settings.Awake():  # lock first: one refused must not release the holder's keep-awake
+            return _night(args)
+    except ledger.Locked as e:
+        print(f"STOP: {e}. Nothing was done.")
+        return 1
 
 
 def _night(args):

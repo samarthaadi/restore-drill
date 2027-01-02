@@ -1,6 +1,7 @@
 import concurrent.futures
 import datetime as dt
 import html.parser
+import io
 import json
 import os
 import re
@@ -24,7 +25,8 @@ FIELDS = {"headline", "verdict", "reason", "kind", "started_at", "finished_at", 
           "notes_restored", "photos_expected", "photos_opened", "usual_checks", "investigation", "nights",
           "next_run_at", "overdue", "report_saved",
           "photos_found",                       # the contract's list, and nothing else; photos_found from slice 4
-          "app_notes_expected", "app_notes_shown"}                      # slice 8
+          "app_notes_expected", "app_notes_shown",                      # slice 8
+          "accepted_at"}                                                # slice 10
 SECRETS = ("owner-kim", "10.0.0.5", "sprite.internal", "conn_", "heliotrope-ledger", "memos.dump", "restored-5f0c9a1e",
            "9f2c41d07a1b", "Traceback", "2027-01-01T050002Z", "a1b2c3d", "note text", "@example.com")
 
@@ -810,6 +812,172 @@ class Owner(unittest.TestCase):
             self.assertEqual(status, 405)
         self.assertEqual(helpers.get(public + "/api/restore")[0], 404)
         self.assert_nothing_done()
+
+
+APPROVED = {"at": "2027-01-01T18:00:00Z", "reason": "heliotrope-ledger is why"}      # the reason is the owner's own
+ACCEPTED = "Accepted by the owner on 1 Jan 2027, 18:00 UTC."
+TYPE_A_REASON = "Type a reason, up to 300 characters."
+NEWER = "There is a newer result. Reload the page."
+PLANTED_WORDS = "We broke this backup on purpose, so it can't be accepted."
+
+
+class Accepted(unittest.TestCase):
+    """Slice 10: an accepted run shows when, never why; only the owner page has the run's ID."""
+
+    def test_there_missing_and_odd(self):
+        self.assertEqual(web.public_view(looks_wrong(approved=APPROVED), NOW)["accepted_at"], "2027-01-01T18:00:00Z")
+        self.assertIsNone(web.public_view(looks_wrong(), NOW)["accepted_at"])
+        for odd in (None, "x", [], {}, {"at": None}, {"at": "2027-01-01"}, {"at": "2027-13-01T18:00:00Z"}, {"at": 5},
+                    {"at": "<b>2027-01-01T18:00:00Z</b>"}):
+            with self.subTest(odd):
+                self.assertIsNone(web.public_view(looks_wrong(approved=odd), NOW)["accepted_at"])
+
+    def test_the_reason_never_leaves(self):
+        run = looks_wrong(approved=APPROVED)
+        for text in (json.dumps(web.public_view(run, NOW)), ledger.markdown(run)):
+            self.assertNotIn("heliotrope", text)
+
+    def test_in_the_report(self):
+        report = ledger.markdown(looks_wrong(approved=APPROVED))
+        self.assertIn(f"\n{ACCEPTED}\n", report)
+        self.assertNotIn("Accepted", ledger.markdown(looks_wrong()))
+
+    def test_the_state_and_the_page(self):
+        base = _folder(self, looks_wrong(approved=APPROVED))
+        public, owner = _server(self, base), _server(self, base, "owner")
+        shown, owners = (json.loads(helpers.get(url + "/api/state")[1]) for url in (public, owner))
+        self.assertNotIn("run_id", shown)
+        self.assertEqual(owners, {**shown, "run_id": "2027-01-01T050002Z"})
+        self.assertLessEqual(set(shown), FIELDS)
+        for url in (public, owner):
+            page = helpers.get(url + "/")[1].decode()                          # also without JavaScript
+            self.assertIn(f'<p id="accepted">{ACCEPTED}</p>', page)
+            self.assertNotIn("heliotrope", page)
+        self.assertIn('<p id="accepted"></p>', helpers.get(_server(self, _folder(self, looks_wrong())) + "/")[1].decode())
+        self.assertIsNone(json.loads(helpers.get(_server(self, mode="owner") + "/api/state")[1])["run_id"])
+
+
+class Expected(unittest.TestCase):
+    """Slice 10: POST /api/expected, only on the owner page, checked as the other posts; approve runs in the
+    background, and GET /api/expected says how it went."""
+
+    BODY = {"run_id": "2027-01-01T050002Z", "reason": "I imported my old notes."}
+    token, post, restarted = Owner.token, Owner.post, Owner.restarted
+
+    def setUp(self):
+        Owner.setUp(self)
+        self.calls, self.release, self.outcome = [], threading.Event(), None
+        self.release.set()
+
+        def approve(run_id, reason):
+            self.calls.append((run_id, reason))
+            self.release.wait(30)
+            if self.outcome:
+                raise self.outcome
+        patcher = mock.patch.object(ledger, "approve", approve)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.release.set)
+
+    def expected(self, url=None):
+        status, body = helpers.get((url or self.url) + "/api/expected")
+        self.assertEqual(status, 200)
+        return json.loads(body)
+
+    def settled(self):
+        for _ in range(200):
+            shown = self.expected()
+            if shown.get("state") != "asking":
+                return shown
+            time.sleep(0.05)
+        self.fail("still asking")
+
+    def test_nothing_asked_yet(self):
+        self.assertEqual(self.expected(), {})
+
+    def test_done(self):
+        self.assertEqual(self.post("/api/expected", self.BODY), (202, {}))
+        self.assertEqual(self.settled(), {"state": "done", "error": None, "run_id": self.BODY["run_id"]})
+        self.assertEqual(self.calls, [(self.BODY["run_id"], self.BODY["reason"])])
+        self.assertEqual(self.expected(self.restarted()), {})           # kept in memory only
+
+    def test_answered_at_once_and_one_at_a_time(self):
+        self.release.clear()
+        self.assertEqual(self.post("/api/expected", self.BODY), (202, {}))
+        self.assertEqual(self.expected(), {"state": "asking", "error": None, "run_id": self.BODY["run_id"]})
+        status, answer = self.post("/api/expected", self.BODY)
+        self.assertEqual(status, 409)
+        self.assertTrue(answer["error"])
+        self.release.set()
+        self.assertEqual(self.settled()["state"], "done")
+        self.assertEqual(self.post("/api/expected", self.BODY)[0], 202)
+        self.settled()
+        self.assertEqual(len(self.calls), 2)
+
+    def test_the_answer_names_the_run_asked_about(self):
+        # settled after the review, point 2: the page shows an answer only under the result it was asked about
+        self.release.clear()
+        self.post("/api/expected", self.BODY)
+        self.assertEqual(self.expected()["run_id"], self.BODY["run_id"])
+        self.release.set()
+        self.assertEqual(self.settled()["run_id"], self.BODY["run_id"])
+        self.post("/api/expected", {**self.BODY, "run_id": "2027-01-02T050002Z"})
+        self.assertEqual(self.settled()["run_id"], "2027-01-02T050002Z")
+
+    def test_refused(self):
+        self.outcome = ledger.Refused(PLANTED_WORDS)
+        self.post("/api/expected", self.BODY)
+        self.assertEqual(self.settled(), {"state": "error", "error": PLANTED_WORDS, "run_id": self.BODY["run_id"]})
+
+    def test_an_unforeseen_exception(self):
+        self.outcome = RuntimeError("Traceback at /home/sprite heliotrope-ledger")
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.post("/api/expected", self.BODY)
+            shown = self.settled()
+        self.assertEqual(shown, {"state": "error", "error": "That did not work.", "run_id": self.BODY["run_id"]})
+        self.assertIn("heliotrope-ledger", err.getvalue())                # the details only on stderr
+
+    def test_token_and_origin(self):
+        for token in ("", self.token() + "x"):
+            self.assertEqual(self.post("/api/expected", self.BODY, token=token)[0], 403)
+        for site in (None, "cross-site", "same-site"):
+            self.assertEqual(self.post("/api/expected", self.BODY, site=site)[0], 403)
+        self.assertEqual((self.calls, self.expected()), ([], {}))
+
+    def test_bad_bodies(self):
+        run_id = self.BODY["run_id"]
+        for raw in (b"", b"not json", b"[]", b'"x"', b"{}"):
+            with self.subTest(raw):
+                self.assertEqual(self.post("/api/expected", raw=raw), (400, {"error": TYPE_A_REASON}))
+        for reason in ("", "   ", "x" * 301, "a\nb", None, 5):
+            with self.subTest(reason):
+                self.assertEqual(self.post("/api/expected", {"run_id": run_id, "reason": reason}),
+                                 (400, {"error": TYPE_A_REASON}))
+        for odd in ({"reason": "x"}, {"run_id": None, "reason": "x"}, {"run_id": 5, "reason": "x"}):
+            with self.subTest(odd):
+                self.assertEqual(self.post("/api/expected", odd), (400, {"error": NEWER}))
+        self.assertEqual((self.calls, self.expected()), ([], {}))
+
+    def test_the_public_page_refuses_both(self):
+        public = f"http://127.0.0.1:{helpers.serve(self, web.handler('public')).server_port}"
+        status, _ = helpers.request("POST", public + "/api/expected", {"Sec-Fetch-Site": "same-origin"},
+                                    data=json.dumps(self.BODY).encode())
+        self.assertEqual(status, 405)
+        self.assertEqual(helpers.get(public + "/api/expected")[0], 404)
+        self.assertEqual(self.calls, [])
+
+    def test_only_the_owner_pages_post_calls_approve(self):
+        # the model has no tools; nothing else in the code asks for an approval
+        callers = []
+        for folder in ("agent", "app", "bench", "common", "ops"):
+            for name in os.listdir(os.path.join(helpers.ROOT, folder)):
+                if name.endswith(".py"):
+                    with open(os.path.join(helpers.ROOT, folder, name)) as f:
+                        if re.search(r"\bapprove\(", f.read()):
+                            callers.append(f"{folder}/{name}")
+        self.assertEqual(sorted(callers), ["agent/ledger.py", "agent/web.py"])
+        with open(os.path.join(helpers.ROOT, "agent", "web.py")) as f:
+            self.assertEqual(len(re.findall(r"ledger\.approve\(", f.read())), 1)
 
 
 class Command(unittest.TestCase):
@@ -1815,6 +1983,171 @@ class WithoutJavaScript(unittest.TestCase):
                       "See the code on GitHub", "The notes are sample notes, made for this demo."):
             self.assertIn(words, seen)
         Shown.assert_headings_say_something(self, dom)
+
+
+PRESS = """<!DOCTYPE html><html><body>
+<iframe src="/" style="width:390px;height:900px;border:0"></iframe>
+<p id="said"></p>
+<script>
+  // Types REASON, presses "This is expected" at 0.5 s, and keeps what the part says at 1 s and at 4 s.
+  const reason = %s, said = [];
+  onload = () => {
+    const page = document.querySelector("iframe").contentDocument;
+    setTimeout(() => { page.getElementById("reason").value = reason; page.getElementById("accept-button").click(); }, 500);
+    setTimeout(() => said.push(page.getElementById("accept-said").textContent), 1000);
+    setTimeout(() => {
+      said.push(page.getElementById("accept-said").textContent);
+      document.getElementById("said").textContent = JSON.stringify(said);
+    }, 4000);
+  };
+</script></body></html>"""
+PART = ("Accept this change Did you make this change yourself? Then accept it. Restore will use this backup, and later "
+        "backups are compared with it. Reason: This is expected")
+
+
+class AcceptPart(unittest.TestCase):
+    """Slice 10, in Chrome: the line under the headline, and the owner's part "Accept this change"."""
+
+    def test_the_line_and_when_the_part_is_shown(self):
+        runs = {"looks_wrong": looks_wrong(), "planted": looks_wrong(planted="PLANTED.txt"),
+                "photos": looks_wrong(reason="photos_do_not_open"), "accepted": looks_wrong(approved=APPROVED),
+                "recoverable": good(), "broken": broken(), "accepted_recoverable": good(approved=APPROVED)}
+        urls = {name: _server(self, _folder(self, run), "owner") for name, run in runs.items()}
+        urls |= {"none": _server(self, mode="owner"), "public": _server(self, _folder(self, looks_wrong())),
+                 "public_accepted": _server(self, _folder(self, looks_wrong(approved=APPROVED)))}
+        doms = _shown(urls)
+        for name in ("looks_wrong", "planted", "photos"):         # a planted one too: the refusal says why
+            self.assertEqual(doms[name].shown("accept"), PART, name)
+        for name in ("accepted", "recoverable", "broken", "accepted_recoverable", "none"):
+            self.assertEqual(doms[name].shown("accept"), "", name)
+        for name in ("public", "public_accepted"):
+            self.assertEqual([e for e in doms[name].all if e["attrs"].get("id") in ("accept", "reason")], [], name)
+        for name in ("accepted", "public_accepted", "accepted_recoverable"):
+            self.assertEqual(doms[name].shown("accepted"), ACCEPTED, name)
+        for name in ("looks_wrong", "public", "none"):
+            self.assertEqual(doms[name].shown("accepted"), "", name)
+        for dom in doms.values():
+            at = {e["attrs"].get("id"): i for i, e in enumerate(dom.all)}
+            self.assertEqual(sorted(("headline", "accepted", "loss"), key=at.get), ["headline", "accepted", "loss"])
+            Shown.assert_order(self, dom)
+            if "accept" in at:
+                self.assertLess(at["accept"], at["restore-button"])     # above Restore
+
+    def test_pressing_it(self):
+        release, asked = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def approve(run_id, reason):
+            asked.append((run_id, reason))
+            if reason == "slow":
+                release.wait(30)
+            if reason == "planted":
+                raise ledger.Refused(PLANTED_WORDS)
+            if reason == "boom":
+                raise RuntimeError("boom")
+        base = _folder(self, looks_wrong())
+        urls = {}
+        for reason in ("ok", "slow", "planted", "boom", "", "<b>x</b>"):
+            with mock.patch.object(settings, "BASE", base):
+                real = web.handler("owner")
+
+            class Handler(real):
+                press = PRESS % json.dumps(reason)
+
+                def do_GET(self):
+                    if self.path == "/press":
+                        return self._send(200, self.press, {"Content-Type": "text/html; charset=utf-8"})
+                    with SERVING, mock.patch.object(settings, "BASE", base), \
+                            mock.patch.object(settings, "now", return_value=NOW):
+                        super().do_GET()
+
+                def log_message(self, *args):
+                    pass
+            urls[reason] = f"http://127.0.0.1:{helpers.serve(self, Handler).server_port}/press"
+        with mock.patch.object(ledger, "approve", approve), mock.patch("sys.stderr", new_callable=io.StringIO):
+            doms = _shown(urls)
+        said = {reason: json.loads(doms[reason].shown("said")) for reason in urls}
+        checking, done = "Checking the backup in Box…", "Accepted. Later backups are compared with this one."
+        self.assertEqual(said["slow"], [checking, checking])
+        self.assertEqual(said["ok"][1], done)
+        self.assertEqual(said["planted"][1], PLANTED_WORDS)
+        self.assertEqual(said["boom"][1], "That did not work.")
+        self.assertEqual(said[""], [TYPE_A_REASON, TYPE_A_REASON])              # refused at once
+        self.assertEqual(said["<b>x</b>"][1], done)
+        self.assertEqual(sorted(asked), sorted(("2027-01-01T050002Z", r) for r in ("ok", "slow", "planted", "boom",
+                                                                                   "<b>x</b>")))
+
+    # Settled after the review, points 1 and 2: the reason and the answer belong to one result.
+    OLDER = "2027-01-01T040002Z"
+
+    def owner(self, bases, expected=None, harness="", release=None):
+        """The owner's page on bases[0]'s records, then on bases[-1]'s once /switch was asked for, and HARNESS at
+        /harness. GET /api/expected gives EXPECTED if given; /release sets RELEASE."""
+        at = [bases[0]]
+        with mock.patch.object(settings, "BASE", bases[0]):
+            real = web.handler("owner")
+
+        class Handler(real):
+            def do_GET(self):
+                if self.path == "/harness":
+                    return self._send(200, harness, {"Content-Type": "text/html; charset=utf-8"})
+                if self.path in ("/switch", "/release"):
+                    if self.path == "/switch":
+                        at[0] = bases[-1]
+                    else:
+                        release.set()
+                        time.sleep(0.2)                           # its answer is kept before the page asks again
+                    return self._send(200, "", {"Content-Type": "text/plain"})
+                if self.path == "/api/expected" and expected is not None:
+                    return self._answer(200, expected)
+                with SERVING, mock.patch.object(settings, "BASE", at[0]), \
+                        mock.patch.object(settings, "now", return_value=NOW):
+                    super().do_GET()
+
+            def log_message(self, *args):
+                pass
+        return f"http://127.0.0.1:{helpers.serve(self, Handler).server_port}"
+
+    def test_a_newer_result_empties_the_reason_and_the_answer(self):
+        release, asked = threading.Event(), []
+        self.addCleanup(release.set)
+
+        def approve(run_id, reason):
+            asked.append((run_id, reason))
+            release.wait(30)
+        older = looks_wrong(run_id=self.OLDER, started_at="2027-01-01T04:00:02Z", finished_at="2027-01-01T04:00:49Z")
+        harness = """<!DOCTYPE html><html><body>
+<iframe src="/" style="width:390px;height:900px;border:0"></iframe><p id="said"></p>
+<script>
+  // Presses for the older result and types another reason for it; then a newer result comes, and the older one's
+  // answer. At the end it presses once more. Keeps the reason and what the part says each time.
+  const said = [];
+  onload = () => {
+    const $ = (id) => document.querySelector("iframe").contentDocument.getElementById(id);
+    const keep = () => said.push([$("reason").value, $("accept-said").textContent]);
+    setTimeout(() => { $("reason").value = "slow"; $("accept-button").click(); }, 500);
+    setTimeout(() => { keep(); $("reason").value = "typed for the older result"; fetch("/switch"); }, 1000);
+    setTimeout(() => fetch("/release"), 5500);
+    setTimeout(() => { keep(); $("accept-button").click(); }, 9500);
+    setTimeout(() => { keep(); document.getElementById("said").textContent = JSON.stringify(said); }, 10500);
+  };
+</script></body></html>"""
+        url = self.owner([_folder(self, older), _folder(self, older, looks_wrong())], harness=harness, release=release)
+        with mock.patch.object(ledger, "approve", approve):
+            dom = Dom(helpers.chrome(url + "/harness", budget=12000))
+        self.assertEqual(json.loads(dom.shown("said")), [["slow", "Checking the backup in Box…"], ["", ""],
+                                                         ["", TYPE_A_REASON]])
+        self.assertEqual(asked, [(self.OLDER, "slow")])          # nothing was asked for the newer result
+
+    def test_after_a_reload_only_the_answer_about_the_result_shown(self):
+        newest = looks_wrong()["run_id"]
+        answers = {"older_done": {"state": "done", "error": None, "run_id": self.OLDER},
+                   "older_refused": {"state": "error", "error": PLANTED_WORDS, "run_id": self.OLDER},
+                   "this_refused": {"state": "error", "error": PLANTED_WORDS, "run_id": newest}}
+        base = _folder(self, looks_wrong())
+        doms = _shown({name: self.owner([base], expected) for name, expected in answers.items()})
+        self.assertEqual({name: dom.shown("accept-said") for name, dom in doms.items()},
+                         {"older_done": "", "older_refused": "", "this_refused": PLANTED_WORDS})
 
 
 # Slice 11: the page extras.

@@ -511,7 +511,7 @@ class Facts(unittest.TestCase):
 DRILLED = ("verdict", "reason", "backup_id", "attempts", "last_proven", "walk_back", "findings", "recover_seconds")
 OLDER = {"backup_id": "2026-12-31T020003Z", "taken_at": "2026-12-31T02:00:03Z", "dump": {"sha256": "a" * 64},
          "files": {"sha256": "b" * 64}, "tables": {"memo": {"rows": 240, "columns": {}}}, "facts": {"notes": 240},
-         "recipe": helpers.DEFAULT_RECIPE}                            # as drill gives it
+         "recipe": helpers.DEFAULT_RECIPE, "high_water": {"memo": 240}}     # as drill gives it (slice 10: high_water)
 
 
 class Told(ModelCase):

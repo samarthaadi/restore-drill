@@ -71,6 +71,7 @@
   .act input, button { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--dim);
                        border-radius: .3rem; padding: .25rem .75rem; }
   .act input { width: 8rem; }
+  .act #reason { width: 16rem; max-width: 100%; box-sizing: border-box; }
 </style>
 </head>
 <body>
@@ -83,6 +84,7 @@
 <div class="badge" id="planted"{{planted_hidden}}>Planted by us for the demo</div>
 <p class="small" id="when"></p>
 <h1 id="headline">{{headline}}</h1>
+<p id="accepted">{{accepted}}</p>
 <p id="loss"></p>
 <p id="newest"></p>
 <div class="compare" id="compare" hidden>
@@ -113,6 +115,14 @@
 <ul id="nights"></ul>
 <p class="small" id="next"></p>
 {{owner}}<section class="act">
+  <div id="accept" hidden>
+    <h2>Accept this change</h2>
+    <p class="small">Did you make this change yourself? Then accept it. Restore will use this backup, and later backups
+      are compared with it.</p>
+    <label>Reason: <input id="reason" autocomplete="off" maxlength="300"></label>
+    <button id="accept-button" type="button">This is expected</button>
+  </div>
+  <p id="accept-said"></p>
   <h2>Restore the notes app</h2>
   <p class="small">This replaces the live notes app with the last good backup. Notes written since then are lost.
     What is replaced is kept until the next restore succeeds.</p>
@@ -199,7 +209,7 @@
     return [fill, time];                 // both still empty
   }
 
-  let latest = {}, playing;              // the state shown last; the replay's timer
+  let latest = {}, playing, answered = {};   // the state shown last; the replay's timer; "This is expected"'s answer
 
   function play(s) {                     // each step as long as it really took, from the state S. Starts nothing.
     const stages = measured(s);
@@ -237,6 +247,13 @@
     $("when").textContent = at ? `Latest drill: ${at}${started ? ", " + started : ""}.` : "";
     $("headline").textContent = s.headline || "";
     $("headline").className = CLASSES[s.verdict] || "";
+    const accepted = when(s.accepted_at);
+    $("accepted").textContent = accepted ? `Accepted by the owner on ${accepted}.` : "";
+    if ($("accept")) $("accept").hidden = !(s.verdict === "looks_wrong" && !accepted);      // the owner's page only
+    if ($("accept") && s.run_id !== latest.run_id) {       // another result: a reason and an answer belong to one
+      $("reason").value = "";
+      $("accept-said").textContent = answered.run_id === s.run_id ? answered.said : "";
+    }
     $("loss").textContent = s.verdict ? s.loss_text || "" : "";
     const newest = s.verdict === "looks_wrong" ? "Restore uses the backup from" : "The last good backup is from";
     const proven = when(s.last_proven_at);
@@ -341,11 +358,30 @@
     $("restore-said").textContent = error;
     if (!error) progress();
   };
+  const ACCEPT = {asking: "Checking the backup in Box…", done: "Accepted. Later backups are compared with this one."};
+
+  async function accepting() {
+    let p;
+    try { p = await (await fetch("/api/expected", {cache: "no-store"})).json(); }
+    catch (e) { setTimeout(accepting, 2000); return; }
+    if (!("state" in p)) return;                                   // {}: nothing asked yet
+    answered = {run_id: p.run_id, said: p.state === "error" ? p.error || "That did not work." : ACCEPT[p.state] || ""};
+    if (p.run_id === latest.run_id) $("accept-said").textContent = answered.said;   // else show() does, if it is its
+    if (p.state === "asking") setTimeout(accepting, 2000);
+    if (p.state === "done") refresh();                             // the line under the headline, and the part goes
+  }
+
+  $("accept-button").onclick = async () => {
+    const error = await ask("/api/expected", {run_id: latest.run_id, reason: $("reason").value});
+    $("accept-said").textContent = error;
+    if (!error) accepting();
+  };
   $("drill-button").onclick = async () => {
     $("drill-said").textContent = await ask("/api/drill", {}) ||
       "A drill has started. The result shows above in a minute.";
   };
   progress();
+  accepting();
 </script>{{/owner}}
 </body>
 </html>

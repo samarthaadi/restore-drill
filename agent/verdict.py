@@ -199,8 +199,8 @@ def headline(run):
     words = " ".join(w for w in (FIRST_WORDS[pair[0]], WORDS[pair[1]]) if w)
     if pair == ("recoverable", "ok") and _photos_open(run) != "pass":
         words += " Photos not opened."           # true until slice 9 opens them
-    if pair[0] in ("broken", "no_backup", "looks_wrong"):
-        words += _walked(run.get("walk_back"))
+    if pair[0] in ("broken", "no_backup", "looks_wrong") and not isinstance(run.get("approved"), dict):
+        words += _walked(run.get("walk_back"))   # accepted, Restore uses this backup, not an older one
     return words
 
 
@@ -262,6 +262,7 @@ FINDING = re.compile("|".join([
     rf"(?:{'|'.join(EMPTIED.values())}): [1-9]\d* in the last good backup, none now\.",
     rf"Note text: {_PERCENT} blank before, {_PERCENT} now\.",
     rf"(?:{'|'.join(WATCHED.values())}): {_COUNT} in the last good backup, {_COUNT} now\.",
+    rf"(?:{'|'.join(WATCHED.values())}): {_COUNT} now, down from a high of [1-9]\d*\.",
     rf"Blank values in (?:{'|'.join(WATCHED)})\.{_NAME}: {_PERCENT} before, {_PERCENT} now\.",
     rf"Table {_NAME} is missing\.", rf"Column {_NAME}\.{_NAME} (?:is missing|has another type)\.",
     r"New tables: [1-9]\d*\.", rf"New columns in {_NAME}: [1-9]\d*\."]))
@@ -308,10 +309,19 @@ def _rounded(percent):
     return math.floor(percent + fractions.Fraction(1, 2))
 
 
+def raise_high_water(old, new):
+    """For each table in WATCHED: the highest of OLD's high water, OLD's own rows and NEW's rows. OLD, the last
+    proven record, may be None or have no high water. A table that is missing counts as not there."""
+    counts = [(old or {}).get("high_water") or {}]
+    counts += [{t: side["tables"][t]["rows"] for t in WATCHED if t in side["tables"]} for side in (old, new) if side]
+    return {t: max(c[t] for c in counts if t in c) for t in WATCHED if any(t in c for c in counts)}
+
+
 def compare(old, new):
     """Everything emptied() says, then what else shows that NEW, a restored copy, isn't like OLD, the last proven
-    backup: note text, rows, blank values, then tables and columns, each in name order. Both must be comparable().
-    Nothing is said twice, and only names from OLD are said."""
+    backup: note text, rows (also a fall from OLD's high water, which catches a slow loss), blank values, then
+    tables and columns, each in name order. Both must be comparable(). Nothing is said twice, and only names from
+    OLD are said."""
     found = emptied(old, new)
     if not old:
         return found
@@ -321,14 +331,17 @@ def compare(old, new):
     if b["empty_notes"] - a["empty_notes"] > settings.EMPTY_NOTES and share - was > settings.EMPTY_NOTES_PERCENT:
         found.append(f"Note text: {_rounded(was)}% blank before, {_rounded(share)}% now.")
     watched = [t for t in sorted(WATCHED) if t in before and t in now]
+    high = old.get("high_water") or {}                       # none: each table's own rows
     for table in watched:
         a, b = before[table]["rows"], now[table]["rows"]
         if table in EMPTIED and a and not b:
             continue                                         # emptied() said it
-        fell, grew = a - b, b - a
+        fell, grew, top = a - b, b - a, high.get(table, a)
         if (fell > settings.FALL_ROWS and fell * 100 > settings.FALL_PERCENT * a
                 or grew > settings.GROW_ROWS and grew * 100 > settings.GROW_PERCENT * a):
             found.append(f"{WATCHED[table]}: {a} in the last good backup, {b} now.")
+        elif top - b > settings.FALL_ROWS and (top - b) * 100 > settings.FALL_PERCENT * top:    # only falls
+            found.append(f"{WATCHED[table]}: {b} now, down from a high of {top}.")
     for table in watched:
         a, b = before[table], now[table]
         for column in sorted(a["columns"]):
